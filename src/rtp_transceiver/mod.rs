@@ -324,6 +324,14 @@ impl RTCRtpTransceiver<'_> {
         self.peer_connection.rtp_transceivers[self.id].current_direction()
     }
 
+    /// Whether the transceiver is stopped: by [`stop`](Self::stop), or by a
+    /// remote description that rejected its m-section (port 0).
+    ///
+    /// See [RTCRtpTransceiver.stopped](https://www.w3.org/TR/webrtc/#dom-rtcrtptransceiver-stopped).
+    pub fn stopped(&self) -> bool {
+        self.peer_connection.rtp_transceivers[self.id].stopped()
+    }
+
     /// Irreversibly stops the transceiver.
     ///
     /// After calling this method, the transceiver will no longer send or receive media.

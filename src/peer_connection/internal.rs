@@ -7,7 +7,7 @@ use crate::peer_connection::handler::interceptor::InterceptorHandlerContext;
 use crate::peer_connection::handler::srtp::SrtpHandlerContext;
 use crate::peer_connection::sdp::{
     MediaSection, PopulateSdpParams, add_candidates_to_media_descriptions, get_by_mid,
-    get_peer_direction, get_rids, have_data_channel, is_ext_map_allow_mixed_set,
+    get_peer_direction, get_rids, have_data_channel, is_ext_map_allow_mixed_set, is_rejected,
     rtp_extensions_from_media_description, track_details_from_sdp,
 };
 use crate::peer_connection::state::signaling_state::check_next_signaling_state;
@@ -306,20 +306,27 @@ impl RTCPeerConnection {
                     }
 
                     // A rejected remote m-section (port 0, not bundle-only) has
-                    // no direction attribute; it is answered, rejected, by the
+                    // no direction attribute. It is answered, rejected, by the
                     // transceiver `set_remote_description` stopped for it
-                    // (`add_transceiver_sdp`).
-                    if media.media_name.port.value == 0 && media.attribute("bundle-only").is_none()
-                    {
-                        if let Some(i) =
-                            RTCPeerConnection::find_by_mid(mid_value, &self.rtp_transceivers)
-                        {
-                            media_sections.push(MediaSection {
-                                mid: mid_value.to_owned(),
-                                transceiver_index: i,
-                                ..Default::default()
-                            });
-                        }
+                    // (`add_transceiver_sdp`), or, with none, by a bare
+                    // rejected section.
+                    if is_rejected(media) {
+                        media_sections.push(
+                            match RTCPeerConnection::find_by_mid(mid_value, &self.rtp_transceivers)
+                            {
+                                Some(i) => MediaSection {
+                                    mid: mid_value.to_owned(),
+                                    transceiver_index: i,
+                                    ..Default::default()
+                                },
+                                None => MediaSection {
+                                    mid: mid_value.to_owned(),
+                                    transceiver_index: usize::MAX,
+                                    rejected_kind: Some(media.media_name.media.clone()),
+                                    ..Default::default()
+                                },
+                            },
+                        );
                         continue;
                     }
 
@@ -443,8 +450,15 @@ impl RTCPeerConnection {
                 Err(_) => return Some(sd.clone()),
             };
 
-            if !parsed.media_descriptions.is_empty() {
-                let mut m = parsed.media_descriptions.remove(0);
+            // On the first section that is not rejected (the BUNDLE tag): a
+            // stopped transceiver's port-0 section is `a=inactive`, and its
+            // candidates would be ignored.
+            if let Some(first) = parsed
+                .media_descriptions
+                .iter()
+                .position(|m| m.media_name.port.value != 0)
+            {
+                let mut m = parsed.media_descriptions.remove(first);
                 m = match add_candidates_to_media_descriptions(
                     &candidates,
                     m,
@@ -453,7 +467,7 @@ impl RTCPeerConnection {
                     Ok(m) => m,
                     Err(_) => return Some(sd.clone()),
                 };
-                parsed.media_descriptions.insert(0, m);
+                parsed.media_descriptions.insert(first, m);
             }
 
             Some(RTCSessionDescription {
