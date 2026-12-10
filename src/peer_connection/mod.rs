@@ -1398,6 +1398,21 @@ impl RTCPeerConnection {
                             continue;
                         }
 
+                        // A rejected m-section (port 0, not bundle-only) stops the
+                        // transceiver it names (RFC 8829/9429 5.10): its sender
+                        // stopped it. It has no direction attribute to read.
+                        if media.media_name.port.value == 0
+                            && media.attribute("bundle-only").is_none()
+                        {
+                            if let Some(i) =
+                                RTCPeerConnection::find_by_mid(mid_value, &self.rtp_transceivers)
+                            {
+                                self.rtp_transceivers[i]
+                                    .stop(&self.media_engine, &mut self.interceptor)?;
+                            }
+                            continue;
+                        }
+
                         let kind = RtpCodecKind::from(media.media_name.media.as_str());
                         let direction = get_peer_direction(media);
                         if kind == RtpCodecKind::Unspecified

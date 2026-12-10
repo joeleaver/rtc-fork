@@ -836,13 +836,33 @@ impl RTCPeerConnection {
             }
         };
 
-        media = media.with_property_attribute(transceiver.direction().to_string());
+        // A stopped transceiver's m-section is offered (and answered) with
+        // port 0, `a=inactive`, and outside the BUNDLE group (RFC 8829/9429
+        // 5.2.2, 5.3.1), so the far side stops its transceiver and ends the
+        // track it received. It keeps its ICE credentials, as browsers'
+        // do: with every section stopped they are the session's only ones.
+        // It used to keep its transport (port 9) with only `a=inactive`,
+        // which reads as a pause.
+        let stopped = transceiver.stopped();
+        if stopped {
+            media.media_name.port = RangedPort {
+                value: 0,
+                range: None,
+            };
+            media = media.with_property_attribute(RTCRtpTransceiverDirection::Inactive.to_string());
+        } else {
+            media = media.with_property_attribute(transceiver.direction().to_string());
+        }
 
         for fingerprint in dtls_fingerprints {
             media = media.with_fingerprint(
                 fingerprint.algorithm.to_owned(),
                 fingerprint.value.to_uppercase(),
             );
+        }
+
+        if stopped {
+            return Ok((d.with_media(media), false));
         }
 
         if should_add_candidates {

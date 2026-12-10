@@ -305,6 +305,24 @@ impl RTCPeerConnection {
                         continue;
                     }
 
+                    // A rejected remote m-section (port 0, not bundle-only) has
+                    // no direction attribute; it is answered, rejected, by the
+                    // transceiver `set_remote_description` stopped for it
+                    // (`add_transceiver_sdp`).
+                    if media.media_name.port.value == 0 && media.attribute("bundle-only").is_none()
+                    {
+                        if let Some(i) =
+                            RTCPeerConnection::find_by_mid(mid_value, &self.rtp_transceivers)
+                        {
+                            media_sections.push(MediaSection {
+                                mid: mid_value.to_owned(),
+                                transceiver_index: i,
+                                ..Default::default()
+                            });
+                        }
+                        continue;
+                    }
+
                     let kind = RtpCodecKind::from(media.media_name.media.as_str());
                     let direction = get_peer_direction(media);
                     if kind == RtpCodecKind::Unspecified
