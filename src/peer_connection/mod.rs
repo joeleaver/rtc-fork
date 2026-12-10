@@ -273,8 +273,8 @@ use crate::peer_connection::sdp::session_description::RTCSessionDescription;
 use crate::peer_connection::sdp::{
     extract_fingerprint, extract_ice_details, get_application_media,
     get_application_media_section_max_message_size, get_application_media_section_sctp_port,
-    get_mid_value, get_peer_direction, has_ice_trickle_option, is_lite_set, sdp_type::RTCSdpType,
-    update_sdp_origin,
+    get_mid_value, get_peer_direction, has_ice_trickle_option, is_lite_set, is_rejected,
+    sdp_type::RTCSdpType, update_sdp_origin,
 };
 use crate::peer_connection::state::RTCIceGatheringState;
 use crate::peer_connection::state::ice_connection_state::RTCIceConnectionState;
@@ -1181,6 +1181,9 @@ impl RTCPeerConnection {
 
                 let i = match RTCPeerConnection::find_by_mid(mid_value, &self.rtp_transceivers) {
                     Some(i) => i,
+                    // An answer's bare rejected section, for a remote
+                    // section we had no transceiver for: nothing to apply.
+                    None if is_rejected(media) => continue,
                     None => return Err(Error::ErrPeerConnTransceiverMidNil),
                 };
 
@@ -1398,6 +1401,19 @@ impl RTCPeerConnection {
                             continue;
                         }
 
+                        // A rejected m-section (port 0, not bundle-only) stops the
+                        // transceiver it names (RFC 8829/9429 5.10): its sender
+                        // stopped it. It has no direction attribute to read.
+                        if is_rejected(media) {
+                            if let Some(i) =
+                                RTCPeerConnection::find_by_mid(mid_value, &self.rtp_transceivers)
+                            {
+                                self.rtp_transceivers[i]
+                                    .stop(&self.media_engine, &mut self.interceptor)?;
+                            }
+                            continue;
+                        }
+
                         let kind = RtpCodecKind::from(media.media_name.media.as_str());
                         let direction = get_peer_direction(media);
                         if kind == RtpCodecKind::Unspecified
@@ -1500,6 +1516,19 @@ impl RTCPeerConnection {
                         };
 
                         if media.is_webrtc_datachannel() {
+                            continue;
+                        }
+
+                        // An answer rejecting a section stops our transceiver
+                        // for it (RFC 8829/9429 5.11): the far side stopped
+                        // its own, or could not take it.
+                        if is_rejected(media) {
+                            if let Some(i) =
+                                RTCPeerConnection::find_by_mid(mid_value, &self.rtp_transceivers)
+                            {
+                                self.rtp_transceivers[i]
+                                    .stop(&self.media_engine, &mut self.interceptor)?;
+                            }
                             continue;
                         }
 

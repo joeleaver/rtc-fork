@@ -633,6 +633,45 @@ pub(crate) struct AddTransceiverSdpParams {
     write_ssrc_attributes_for_simulcast: bool,
 }
 
+/// A rejected m-section: port 0, no transport, only its `mid` (RFC 9429
+/// 5.3.1), as for a kind we have no codec for.
+fn rejected_media_section(kind: String, mid_value: &str) -> MediaDescription {
+    MediaDescription {
+        media_name: MediaName {
+            media: kind,
+            port: RangedPort {
+                value: 0,
+                range: None,
+            },
+            protos: vec![
+                "UDP".to_owned(),
+                "TLS".to_owned(),
+                "RTP".to_owned(),
+                "SAVPF".to_owned(),
+            ],
+            formats: vec!["0".to_owned()],
+        },
+        media_title: None,
+        // We need to include connection information even if we're rejecting a track, otherwise Firefox will fail to
+        // parse the SDP with an error like:
+        // SIPCC Failed to parse SDP: SDP Parse Error on line 50:  c= connection line not specified for every media level, validation failed.
+        // In addition this makes our SDP compliant with RFC 4566 Section 5.7: https://datatracker.ietf.org/doc/html/rfc4566#section-5.7
+        connection_information: Some(ConnectionInformation {
+            network_type: "IN".to_owned(),
+            address_type: "IP4".to_owned(),
+            address: Some(Address {
+                address: "0.0.0.0".to_owned(),
+                ttl: None,
+                range: None,
+            }),
+        }),
+        bandwidth: vec![],
+        encryption_key: None,
+        attributes: vec![],
+    }
+    .with_value_attribute(ATTR_KEY_MID.to_owned(), mid_value.to_owned())
+}
+
 impl RTCPeerConnection {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn add_transceiver_sdp(
@@ -713,42 +752,10 @@ impl RTCPeerConnection {
             // Explicitly reject track if we don't have the codec
             // RFC 9429 Section 5.3.1: Set port=0 to reject, further processing can be skipped
             // However, mid attribute is still needed for offer/answer correlation with BUNDLE
-            d = d.with_media(
-                MediaDescription {
-                    media_name: MediaName {
-                        media: transceiver.kind().to_string(),
-                        port: RangedPort {
-                            value: 0,
-                            range: None,
-                        },
-                        protos: vec![
-                            "UDP".to_owned(),
-                            "TLS".to_owned(),
-                            "RTP".to_owned(),
-                            "SAVPF".to_owned(),
-                        ],
-                        formats: vec!["0".to_owned()],
-                    },
-                    media_title: None,
-                    // We need to include connection information even if we're rejecting a track, otherwise Firefox will fail to
-                    // parse the SDP with an error like:
-                    // SIPCC Failed to parse SDP: SDP Parse Error on line 50:  c= connection line not specified for every media level, validation failed.
-                    // In addition this makes our SDP compliant with RFC 4566 Section 5.7: https://datatracker.ietf.org/doc/html/rfc4566#section-5.7
-                    connection_information: Some(ConnectionInformation {
-                        network_type: "IN".to_owned(),
-                        address_type: "IP4".to_owned(),
-                        address: Some(Address {
-                            address: "0.0.0.0".to_owned(),
-                            ttl: None,
-                            range: None,
-                        }),
-                    }),
-                    bandwidth: vec![],
-                    encryption_key: None,
-                    attributes: vec![],
-                }
-                .with_value_attribute(ATTR_KEY_MID.to_owned(), mid_value),
-            );
+            d = d.with_media(rejected_media_section(
+                transceiver.kind().to_string(),
+                &mid_value,
+            ));
             return Ok((d, false));
         }
 
@@ -836,13 +843,33 @@ impl RTCPeerConnection {
             }
         };
 
-        media = media.with_property_attribute(transceiver.direction().to_string());
+        // A stopped transceiver's m-section is offered (and answered) with
+        // port 0, `a=inactive`, and outside the BUNDLE group (RFC 8829/9429
+        // 5.2.2, 5.3.1), so the far side stops its transceiver and ends the
+        // track it received. It keeps its ICE credentials, as browsers'
+        // do: with every section stopped they are the session's only ones.
+        // It used to keep its transport (port 9) with only `a=inactive`,
+        // which reads as a pause.
+        let stopped = transceiver.stopped();
+        if stopped {
+            media.media_name.port = RangedPort {
+                value: 0,
+                range: None,
+            };
+            media = media.with_property_attribute(RTCRtpTransceiverDirection::Inactive.to_string());
+        } else {
+            media = media.with_property_attribute(transceiver.direction().to_string());
+        }
 
         for fingerprint in dtls_fingerprints {
             media = media.with_fingerprint(
                 fingerprint.algorithm.to_owned(),
                 fingerprint.value.to_uppercase(),
             );
+        }
+
+        if stopped {
+            return Ok((d.with_media(media), false));
         }
 
         if should_add_candidates {
@@ -1016,6 +1043,16 @@ pub(crate) struct MediaSection {
     pub(crate) data: bool,
     pub(crate) match_extensions: HashMap<String, u16>,
     pub(crate) rid_map: Vec<SimulcastRid>,
+    /// A remote rejected m-section (port 0) with no transceiver of ours:
+    /// answered with a rejected section of this media kind, so the answer
+    /// has as many m-lines as the offer (RFC 3264 6).
+    pub(crate) rejected_kind: Option<String>,
+}
+
+/// Whether a remote m-section is rejected: port 0 and not `bundle-only`
+/// (RFC 8829/9429 5.10, 5.11). It carries no direction attribute to read.
+pub(crate) fn is_rejected(media: &MediaDescription) -> bool {
+    media.media_name.port.value == 0 && media.attribute("bundle-only").is_none()
 }
 
 pub(crate) struct PopulateSdpParams {
@@ -1102,14 +1139,35 @@ impl RTCPeerConnection {
             *count += 1;
         };
 
+        // The candidates go on the first section that is not rejected (the
+        // BUNDLE tag), not on a stopped transceiver's port-0 section.
+        let candidates_index = media_sections.iter().position(|m| {
+            m.rejected_kind.is_none()
+                && (m.data
+                    || transceivers
+                        .get(m.transceiver_index)
+                        .is_some_and(|t| !t.stopped()))
+        });
+
         for (i, m) in media_sections.iter().enumerate() {
+            if let Some(kind) = &m.rejected_kind {
+                d = d.with_media(
+                    rejected_media_section(kind.clone(), &m.mid)
+                        .with_ice_credentials(
+                            ice_params.username_fragment.clone(),
+                            ice_params.password.clone(),
+                        )
+                        .with_property_attribute(RTCRtpTransceiverDirection::Inactive.to_string()),
+                );
+                continue;
+            }
             if m.data && m.transceiver_index != usize::MAX {
                 return Err(Error::ErrSDPMediaSectionMediaDataChanInvalid);
             } else if !m.data && m.transceiver_index >= transceivers.len() {
                 return Err(Error::ErrSDPMediaSectionTrackInvalid);
             }
 
-            let should_add_candidates = i == 0;
+            let should_add_candidates = candidates_index == Some(i);
 
             let should_add_id = if m.data {
                 let params = AddDataMediaSectionParams {
