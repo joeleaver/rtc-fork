@@ -77,11 +77,17 @@ impl RTCRtpTransceiverInternal {
             } else {
                 None
             },
-            receiver: if init.direction.has_recv() {
-                Some(RTCRtpReceiverInternal::new(kind, vec![]))
-            } else {
-                None
-            },
+            // Every transceiver has a receiver, whatever its direction (W3C
+            // webrtc 5.4, "create an RTCRtpTransceiver"): the direction can
+            // gain `recv` later, by the app's `set_direction` or a remote
+            // offer, and the remote track then needs a receiver to land on.
+            // Upstream made one only for a direction that already received,
+            // so a section first negotiated sendonly or inactive (a
+            // transceiver an answerer made for a recvonly offer is sendonly)
+            // never surfaced the far side's track once it started sending.
+            // What is received still follows the direction: `start_rtp` and
+            // `rtp_receiver` look at `has_recv`.
+            receiver: Some(RTCRtpReceiverInternal::new(kind, vec![])),
             direction: init.direction,
             current_direction: RTCRtpTransceiverDirection::Unspecified,
             preferred_codecs: vec![],

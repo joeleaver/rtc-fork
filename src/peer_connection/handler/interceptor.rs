@@ -422,6 +422,19 @@ impl<'a> InterceptorHandler<'a> {
             return false;
         }
 
+        // Only a transceiver that receives takes an undeclared stream. Every
+        // transceiver has a receiver whatever its direction, so its presence
+        // no longer says that it receives; the declared and rid paths are
+        // gated the same way, by `start_rtp` giving codings only to one whose
+        // direction has `recv`.
+        if !self
+            .rtp_transceivers
+            .first()
+            .is_some_and(|t| t.direction().has_recv())
+        {
+            return false;
+        }
+
         if let Some(transceiver) = self.rtp_transceivers.first()
             && let Some(receiver) = transceiver.receiver()
             && !receiver.track().codings().is_empty()
@@ -1544,5 +1557,58 @@ mod stream_binding_tests {
             recorder.bound_ssrcs(),
             "the layer and its retransmission stream are both real streams"
         );
+    }
+
+    /// The only transceiver, in `direction`, with VP8 negotiated and no stream
+    /// declared: what the single-section shortcut (`bind_undeclared_ssrc`)
+    /// looks at.
+    fn undeclared_transceiver(direction: RTCRtpTransceiverDirection) -> RTCRtpTransceiverInternal {
+        let mut transceiver = RTCRtpTransceiverInternal::new(
+            RtpCodecKind::Video,
+            None,
+            RTCRtpTransceiverInit {
+                direction,
+                streams: vec![],
+                send_encodings: vec![],
+            },
+        );
+        transceiver
+            .receiver_mut()
+            .as_mut()
+            .expect("every transceiver has a receiver")
+            .set_codec_preferences(vec![codec(96, "video/VP8", "")]);
+        transceiver
+    }
+
+    /// An SSRC the SDP never declared is taken by the only transceiver when it
+    /// receives (the positive control for the test below)...
+    #[test]
+    fn an_undeclared_ssrc_binds_to_a_receiving_transceiver() {
+        let mut transceivers = vec![undeclared_transceiver(RTCRtpTransceiverDirection::Recvonly)];
+        let recorder = Recorder::default();
+        let mut interceptor = recorder.clone();
+
+        feed(&mut transceivers, &mut interceptor, 3000, 96, 1);
+
+        assert_eq!(vec![3000], recorder.bound_ssrcs());
+    }
+
+    /// ...and not by one that does not: a sendonly transceiver has a receiver
+    /// (W3C webrtc 5.4), but nothing is received on it, so the far side's
+    /// stray RTP binds no stream and opens no track.
+    #[test]
+    fn an_undeclared_ssrc_does_not_bind_to_a_transceiver_that_does_not_receive() {
+        for direction in [
+            RTCRtpTransceiverDirection::Sendonly,
+            RTCRtpTransceiverDirection::Inactive,
+        ] {
+            let mut transceivers = vec![undeclared_transceiver(direction)];
+            let recorder = Recorder::default();
+            let mut interceptor = recorder.clone();
+
+            feed(&mut transceivers, &mut interceptor, 3000, 96, 1);
+
+            assert!(recorder.bound_ssrcs().is_empty(), "{direction}");
+        }
     }
 }

@@ -102,8 +102,8 @@
 
 use crate::media_stream::MediaStreamId;
 use crate::peer_connection::RTCPeerConnection;
-use crate::rtp_transceiver::rtp_sender::RTCRtpCodecParameters;
 use crate::rtp_transceiver::rtp_sender::rtp_encoding_parameters::RTCRtpEncodingParameters;
+use crate::rtp_transceiver::rtp_sender::{RTCRtpCodecParameters, RtpCodecKind};
 pub use direction::RTCRtpTransceiverDirection;
 use log::trace;
 use shared::error::Result;
@@ -234,6 +234,20 @@ impl RTCRtpTransceiver<'_> {
         // peer_connection is mutable borrow, its rtp_transceivers won't be resized,
         // so, [self.id] here is safe.
         self.peer_connection.rtp_transceivers[self.id].mid()
+    }
+
+    /// Returns the media kind (audio or video) this transceiver was made for.
+    ///
+    /// A browser reads it from `receiver.track.kind`, which is set from the
+    /// moment the transceiver is made. Here the receiver's track is filled in
+    /// only when a remote description names one, and the sender has no track
+    /// until one is added, so neither can tell the kind of a transceiver that
+    /// has sent and received nothing yet (one an answerer made for a
+    /// receive-only offer, say).
+    pub fn kind(&self) -> RtpCodecKind {
+        // peer_connection is mutable borrow, its rtp_transceivers won't be resized,
+        // so, [self.id] here is safe.
+        self.peer_connection.rtp_transceivers[self.id].kind()
     }
 
     /// Returns the id of this transceiver's [`RTCRtpSender`], if it has one.
