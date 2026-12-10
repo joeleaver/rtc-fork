@@ -351,6 +351,9 @@ impl RTCPeerConnection {
                             transceiver_index: i,
                             match_extensions: extensions,
                             rid_map: get_rids(media),
+                            // An answer (`include_unmatched` is an offer's):
+                            // the direction the offer gave, to intersect.
+                            remote_direction: (!include_unmatched).then_some(direction),
                             ..Default::default()
                         });
                     } else {

@@ -858,7 +858,11 @@ impl RTCPeerConnection {
             };
             media = media.with_property_attribute(RTCRtpTransceiverDirection::Inactive.to_string());
         } else {
-            media = media.with_property_attribute(transceiver.direction().to_string());
+            let direction = match media_section.remote_direction {
+                Some(offered) => transceiver.direction().intersect(offered.reverse()),
+                None => transceiver.direction(),
+            };
+            media = media.with_property_attribute(direction.to_string());
         }
 
         for fingerprint in dtls_fingerprints {
@@ -1047,6 +1051,10 @@ pub(crate) struct MediaSection {
     /// answered with a rejected section of this media kind, so the answer
     /// has as many m-lines as the offer (RFC 3264 6).
     pub(crate) rejected_kind: Option<String>,
+    /// In an answer, the offered section's direction: the answer's is the
+    /// transceiver's intersected with its reverse (RFC 3264 6.1, RFC 9429
+    /// 5.3.1), so an `inactive` offer is answered `inactive`.
+    pub(crate) remote_direction: Option<RTCRtpTransceiverDirection>,
 }
 
 /// Whether a remote m-section is rejected: port 0 and not `bundle-only`
