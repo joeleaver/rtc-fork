@@ -1422,13 +1422,15 @@ impl RTCPeerConnection {
                             continue;
                         }
 
+                        // `inactive` is a direction, not a stop: the section
+                        // can come back to sendrecv. Only a rejected section
+                        // (port 0, above) stops the transceiver (RFC 9429
+                        // 5.10). Upstream stopped it here, standing in for
+                        // the port 0 it did not send for a stopped
+                        // transceiver.
                         let transceiver = if let Some(i) =
                             RTCPeerConnection::find_by_mid(mid_value, &self.rtp_transceivers)
                         {
-                            if direction == RTCRtpTransceiverDirection::Inactive {
-                                self.rtp_transceivers[i]
-                                    .stop(&self.media_engine, &mut self.interceptor)?;
-                            }
                             Some(&mut self.rtp_transceivers[i])
                         } else {
                             RTCPeerConnection::satisfy_type_and_direction(

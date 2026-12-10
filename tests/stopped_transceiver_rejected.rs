@@ -308,3 +308,46 @@ fn candidates_go_on_the_first_live_section() -> R {
     assert!(secs[1].contains("a=candidate"), "{}", local.sdp);
     Ok(())
 }
+
+/// `inactive` is a direction, not a stop: a section offered inactive keeps
+/// both transceivers, is answered on a live port, and comes back to
+/// sendrecv on the next offer.
+#[test]
+fn an_inactive_section_is_not_stopped_and_comes_back() -> R {
+    let (mut a, mut b) = (peer()?, peer()?);
+    a.add_track(video_track("one", 1111))?;
+    negotiate(&mut a, &mut b)?;
+
+    let id = a.get_transceivers().next().expect("a transceiver");
+    a.rtp_transceiver(id)
+        .expect("the transceiver")
+        .set_direction(rtc::rtp_transceiver::RTCRtpTransceiverDirection::Inactive);
+    let offer = a.create_offer(None)?;
+    assert!(offer.sdp.contains("a=inactive"), "{}", offer.sdp);
+    a.set_local_description(Instant::now(), offer.clone())?;
+    b.set_remote_description(Instant::now(), offer)?;
+    assert!(
+        !first_stopped(&mut b),
+        "inactive does not stop the answerer's"
+    );
+    let answer = b.create_answer(None)?;
+    assert_ne!(sections(&answer).0[0].1, 0, "{}", answer.sdp);
+    b.set_local_description(Instant::now(), answer.clone())?;
+    a.set_remote_description(Instant::now(), answer)?;
+    assert!(!first_stopped(&mut a), "nor the offerer's");
+
+    a.rtp_transceiver(id)
+        .expect("the transceiver")
+        .set_direction(rtc::rtp_transceiver::RTCRtpTransceiverDirection::Sendrecv);
+    let offer = a.create_offer(None)?;
+    assert!(offer.sdp.contains("a=sendrecv"), "{}", offer.sdp);
+    a.set_local_description(Instant::now(), offer.clone())?;
+    b.set_remote_description(Instant::now(), offer)?;
+    let answer = b.create_answer(None)?;
+    assert_ne!(sections(&answer).0[0].1, 0, "{}", answer.sdp);
+    assert!(!answer.sdp.contains("a=inactive"), "{}", answer.sdp);
+    b.set_local_description(Instant::now(), answer.clone())?;
+    a.set_remote_description(Instant::now(), answer)?;
+    assert!(!first_stopped(&mut a) && !first_stopped(&mut b));
+    Ok(())
+}
