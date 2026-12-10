@@ -351,6 +351,9 @@ impl RTCPeerConnection {
                             transceiver_index: i,
                             match_extensions: extensions,
                             rid_map: get_rids(media),
+                            // An answer (`include_unmatched` is an offer's):
+                            // the direction the offer gave, to intersect.
+                            remote_direction: (!include_unmatched).then_some(direction),
                             ..Default::default()
                         });
                     } else {
@@ -1176,11 +1179,25 @@ impl RTCPeerConnection {
                                 }
                             }
                         }
-                        RTCSdpType::Answer
-                            if m.attribute(transceiver.direction().to_string().as_str())
-                                .is_none() =>
-                        {
-                            return true;
+                        RTCSdpType::Answer => {
+                            // Step 5.3.2: the answer's direction is the
+                            // transceiver's intersected with the offer's
+                            // reverse (as the answer was written).
+                            let offered = self
+                                .current_remote_description
+                                .as_ref()
+                                .zip(transceiver.mid().as_ref())
+                                .and_then(|(remote, mid)| get_by_mid(mid.as_str(), remote))
+                                .map(get_peer_direction);
+                            let expected = match offered {
+                                Some(o) if o != RTCRtpTransceiverDirection::Unspecified => {
+                                    transceiver.direction().intersect(o.reverse())
+                                }
+                                _ => transceiver.direction(),
+                            };
+                            if m.attribute(expected.to_string().as_str()).is_none() {
+                                return true;
+                            }
                         }
                         _ => {}
                     };

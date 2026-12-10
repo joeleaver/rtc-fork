@@ -8,9 +8,11 @@ use std::time::Instant;
 
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_VP8, MediaEngine};
+use rtc::peer_connection::event::RTCPeerConnectionEvent;
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::peer_connection::transport::{CandidateConfig, CandidateHostConfig, RTCIceCandidate};
 use rtc::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
+use rtc::rtp_transceiver::RTCRtpTransceiverDirection::{self, Inactive, Recvonly, Sendonly};
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
@@ -103,6 +105,13 @@ fn without_direction(section: &str) -> String {
         .filter(|l| *l != "a=inactive")
         .collect::<Vec<_>>()
         .join("\r\n")
+}
+
+fn first_current(pc: &mut RTCPeerConnection) -> RTCRtpTransceiverDirection {
+    let id = pc.get_transceivers().next().expect("a transceiver");
+    pc.rtp_transceiver(id)
+        .expect("the transceiver")
+        .current_direction()
 }
 
 fn stop_first(pc: &mut RTCPeerConnection) -> R {
@@ -306,5 +315,67 @@ fn candidates_go_on_the_first_live_section() -> R {
     let secs = section_texts(&local.sdp);
     assert!(!secs[0].contains("a=candidate"), "{}", local.sdp);
     assert!(secs[1].contains("a=candidate"), "{}", local.sdp);
+    Ok(())
+}
+
+/// `inactive` is a direction, not a stop: a section offered inactive keeps
+/// both transceivers, is answered on a live port, and comes back to
+/// sendrecv on the next offer.
+#[test]
+fn an_inactive_section_is_not_stopped_and_comes_back() -> R {
+    let (mut a, mut b) = (peer()?, peer()?);
+    a.add_track(video_track("one", 1111))?;
+    negotiate(&mut a, &mut b)?;
+
+    let id = a.get_transceivers().next().expect("a transceiver");
+    a.rtp_transceiver(id)
+        .expect("the transceiver")
+        .set_direction(Inactive);
+    let offer = a.create_offer(None)?;
+    assert!(offer.sdp.contains("a=inactive"), "{}", offer.sdp);
+    a.set_local_description(Instant::now(), offer.clone())?;
+    b.set_remote_description(Instant::now(), offer)?;
+    assert!(
+        !first_stopped(&mut b),
+        "inactive does not stop the answerer's"
+    );
+    let answer = b.create_answer(None)?;
+    assert_ne!(sections(&answer).0[0].1, 0, "{}", answer.sdp);
+    let first = &section_texts(&answer.sdp)[0];
+    assert!(
+        first.contains("a=inactive"),
+        "inactive is answered inactive: {first}"
+    );
+    while b.poll_event().is_some() {}
+    b.set_local_description(Instant::now(), answer.clone())?;
+    // Its answer is what it should be: no negotiation is needed (W3C
+    // 4.7.3, 5.3.2 compares with the intersected direction).
+    let mut needed = 0;
+    while let Some(event) = b.poll_event() {
+        if matches!(event, RTCPeerConnectionEvent::OnNegotiationNeededEvent) {
+            needed += 1;
+        }
+    }
+    assert_eq!(needed, 0, "the answerer needs no new negotiation");
+    a.set_remote_description(Instant::now(), answer)?;
+    assert!(!first_stopped(&mut a), "nor the offerer's");
+    assert_eq!(first_current(&mut a), Inactive);
+    assert_eq!(first_current(&mut b), Inactive);
+
+    a.rtp_transceiver(id)
+        .expect("the transceiver")
+        .set_direction(RTCRtpTransceiverDirection::Sendrecv);
+    let offer = a.create_offer(None)?;
+    assert!(offer.sdp.contains("a=sendrecv"), "{}", offer.sdp);
+    a.set_local_description(Instant::now(), offer.clone())?;
+    b.set_remote_description(Instant::now(), offer)?;
+    let answer = b.create_answer(None)?;
+    assert_ne!(sections(&answer).0[0].1, 0, "{}", answer.sdp);
+    assert!(!answer.sdp.contains("a=inactive"), "{}", answer.sdp);
+    b.set_local_description(Instant::now(), answer.clone())?;
+    a.set_remote_description(Instant::now(), answer)?;
+    assert!(!first_stopped(&mut a) && !first_stopped(&mut b));
+    assert_eq!(first_current(&mut a), Sendonly);
+    assert_eq!(first_current(&mut b), Recvonly);
     Ok(())
 }
