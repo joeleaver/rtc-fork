@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_VP8, MediaEngine};
+use rtc::peer_connection::event::RTCPeerConnectionEvent;
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::peer_connection::transport::{CandidateConfig, CandidateHostConfig, RTCIceCandidate};
 use rtc::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
@@ -345,7 +346,17 @@ fn an_inactive_section_is_not_stopped_and_comes_back() -> R {
         first.contains("a=inactive"),
         "inactive is answered inactive: {first}"
     );
+    while b.poll_event().is_some() {}
     b.set_local_description(Instant::now(), answer.clone())?;
+    // Its answer is what it should be: no negotiation is needed (W3C
+    // 4.7.3, 5.3.2 compares with the intersected direction).
+    let mut needed = 0;
+    while let Some(event) = b.poll_event() {
+        if matches!(event, RTCPeerConnectionEvent::OnNegotiationNeededEvent) {
+            needed += 1;
+        }
+    }
+    assert_eq!(needed, 0, "the answerer needs no new negotiation");
     a.set_remote_description(Instant::now(), answer)?;
     assert!(!first_stopped(&mut a), "nor the offerer's");
     assert_eq!(first_current(&mut a), Inactive);
