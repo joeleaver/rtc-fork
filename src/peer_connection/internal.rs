@@ -873,6 +873,27 @@ impl RTCPeerConnection {
     pub(super) fn start_rtp(&mut self, remote_desc: RTCSessionDescription) -> Result<()> {
         self.start_rtp_senders()?;
 
+        // From here on, and not before, a stream the description does not
+        // declare may open on these sections (`bind_undeclared_ssrc`).
+        for transceiver in self.rtp_transceivers.iter_mut() {
+            let receiving = transceiver.direction().has_recv()
+                && transceiver
+                    .mid()
+                    .as_ref()
+                    .and_then(|mid| get_by_mid(mid.as_str(), &remote_desc))
+                    .is_some_and(|media| {
+                        !is_rejected(media)
+                            && !matches!(
+                                get_peer_direction(media),
+                                RTCRtpTransceiverDirection::Recvonly
+                                    | RTCRtpTransceiverDirection::Inactive
+                            )
+                    });
+            if let Some(receiver) = transceiver.receiver_mut() {
+                receiver.set_receiving(receiving);
+            }
+        }
+
         let incoming_tracks = if let Some(parsed) = &remote_desc.parsed {
             track_details_from_sdp(parsed)
         } else {

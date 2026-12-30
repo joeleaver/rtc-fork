@@ -40,6 +40,12 @@ pub(crate) struct RTCRtpReceiverInternal {
     receive_codings: Vec<RTCRtpCodingParameters>,
     receive_codecs: Vec<RTCRtpCodecParameters>,
 
+    /// Whether the last description applied by `RTCPeerConnection::start_rtp`
+    /// has the far side sending here. The transceiver's direction runs ahead of
+    /// that: it gains `recv` when an offer arrives, or when the application asks
+    /// for it, before the answer gives this receiver its track.
+    receiving: bool,
+
     last_returned_parameters: Option<RTCRtpReceiveParameters>,
 }
 
@@ -54,12 +60,21 @@ impl RTCRtpReceiverInternal {
             receive_codings,
 
             receive_codecs: vec![],
+            receiving: false,
             last_returned_parameters: None,
         }
     }
 
     pub(crate) fn kind(&self) -> RtpCodecKind {
         self.kind
+    }
+
+    pub(crate) fn receiving(&self) -> bool {
+        self.receiving
+    }
+
+    pub(crate) fn set_receiving(&mut self, receiving: bool) {
+        self.receiving = receiving;
     }
 
     pub(crate) fn track(&self) -> &MediaStreamTrack {
