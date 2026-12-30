@@ -18,6 +18,7 @@ use crate::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpHeaderExtensionParam
 use crate::rtp_transceiver::{PayloadType, SSRC};
 use interceptor::Interceptor;
 use shared::error::Result;
+use shared::util::math_rand_alpha;
 use std::time::Duration;
 
 /// RTPReceiver allows an application to inspect the receipt of a TrackRemote
@@ -53,7 +54,15 @@ impl RTCRtpReceiverInternal {
     pub(crate) fn new(kind: RtpCodecKind, receive_codings: Vec<RTCRtpCodingParameters>) -> Self {
         Self {
             kind,
-            track: Default::default(),
+            // A receiver has a track of its kind, with an id of its own, from the start (W3C
+            // webrtc 5.3). A remote description that names the track replaces it.
+            track: MediaStreamTrack::new(
+                String::new(),
+                math_rand_alpha(16),
+                String::new(),
+                kind,
+                vec![],
+            ),
             contributing_sources: vec![],
             synchronization_sources: vec![],
             jitter_buffer_target: Default::default(),

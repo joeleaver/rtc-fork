@@ -870,6 +870,31 @@ impl RTCPeerConnection {
         Ok(())
     }
 
+    /// The id of the track received on section `mid`, which the remote description calls
+    /// `named` (empty when it has no `a=msid`). Packets and events reach the application by
+    /// track id, so it is unique among the sections being received: one that is absent, or that
+    /// another section has, gives way to the receiver's own, as in a browser.
+    fn remote_track_id(&self, mid: &str, named: &str) -> String {
+        let taken = |id: &str| {
+            self.rtp_transceivers.iter().any(|transceiver| {
+                transceiver.mid().as_deref() != Some(mid)
+                    && transceiver.receiver().as_ref().is_some_and(|receiver| {
+                        receiver.receiving() && receiver.track().track_id() == id
+                    })
+            })
+        };
+        let own = self
+            .rtp_transceivers
+            .iter()
+            .find(|transceiver| transceiver.mid().as_deref() == Some(mid))
+            .and_then(|transceiver| transceiver.receiver().as_ref())
+            .map_or("", |receiver| receiver.track().track_id().as_str());
+        [named, own]
+            .into_iter()
+            .find(|id| !id.is_empty() && !taken(id))
+            .map_or_else(|| math_rand_alpha(16), str::to_owned)
+    }
+
     pub(super) fn start_rtp(&mut self, remote_desc: RTCSessionDescription) -> Result<()> {
         self.start_rtp_senders()?;
 
@@ -900,9 +925,9 @@ impl RTCPeerConnection {
             vec![]
         };
 
-        let only_one_rtp_transceiver = self.rtp_transceivers.len() == 1;
-
-        for incoming_track in incoming_tracks.into_iter() {
+        for mut incoming_track in incoming_tracks.into_iter() {
+            incoming_track.track_id =
+                self.remote_track_id(&incoming_track.mid, &incoming_track.track_id);
             if let Some(transceiver) = self.rtp_transceivers.iter_mut().find(|transceiver| {
                 transceiver.mid().as_ref() == Some(&incoming_track.mid)
                     && incoming_track.kind == transceiver.kind()
@@ -974,10 +999,11 @@ impl RTCPeerConnection {
                     //
                     // The bind happens once the codec is known, in the endpoint handler's
                     // `find_track_id_by_ssrc`.
-                } else if only_one_rtp_transceiver {
-                    // If the remote SDP has only one media rtp transceiver, the ssrc doesn't have to be explicitly declared
-                    // here, we should add a track but with 0 ssrc. The reason is to provide stream_id and track_id information for later usage
-                    // when received the first RTP packet. So, it is placeholder here.
+                } else {
+                    // Neither SSRC nor rids declared, which is allowed however many sections
+                    // there are (RFC 9429 5.10). The track is named here, without a coding; the
+                    // first RTP packet that belongs to the section gives it one
+                    // (`bind_undeclared_ssrc`).
                     receiver.set_track(MediaStreamTrack::new(
                         incoming_track.stream_id,
                         incoming_track.track_id,
@@ -985,8 +1011,6 @@ impl RTCPeerConnection {
                         incoming_track.kind,
                         vec![], // Defer receiver's track's codec until received the first RTP packet with payload_type in endpoint handler
                     ));
-                } else {
-                    return Err(Error::ErrRTPReceiverForSSRCTrackStreamNotFound);
                 }
 
                 receiver.set_coding_parameters(receive_codings);
