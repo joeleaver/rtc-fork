@@ -422,16 +422,19 @@ impl<'a> InterceptorHandler<'a> {
             return false;
         }
 
-        // Only a transceiver that receives takes an undeclared stream. Every
-        // transceiver has a receiver whatever its direction, so its presence
-        // no longer says that it receives; the declared and rid paths are
-        // gated the same way, by `start_rtp` giving codings only to one whose
-        // direction has `recv`.
-        if !self
-            .rtp_transceivers
-            .first()
-            .is_some_and(|t| t.direction().has_recv())
-        {
+        // Only a transceiver that receives takes an undeclared stream, and only
+        // once the negotiation that says so is complete. Every transceiver has a
+        // receiver whatever its direction, so its presence says nothing. Nor is
+        // the direction enough: it gains `recv` as soon as an offer arrives,
+        // while the receiver gets its track in `start_rtp`, when the answer is
+        // set. A stream opened in between was announced with the receiver's
+        // empty track (no id, no kind), and again with the real one. Its packets
+        // are dropped instead, and the first one after the answer opens it. The
+        // declared and rid paths are gated the same way, by the codings
+        // `start_rtp` gives.
+        if !self.rtp_transceivers.first().is_some_and(|t| {
+            t.direction().has_recv() && t.receiver().as_ref().is_some_and(|r| r.receiving())
+        }) {
             return false;
         }
 
@@ -1122,6 +1125,8 @@ mod stream_binding_tests {
     use super::*;
     use crate::media_stream::track::MediaStreamTrack;
     use crate::peer_connection::configuration::media_engine::MIME_TYPE_RTX;
+    use crate::peer_connection::message::RTCMessage;
+    use crate::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
     use crate::rtp_transceiver::rtp_sender::{
         RTCRtpCodec, RTCRtpCodecParameters, RTCRtpEncodingParameters,
         RTCRtpHeaderExtensionCapability, RTCRtpRtxParameters, RtpCodecKind,
@@ -1572,11 +1577,12 @@ mod stream_binding_tests {
                 send_encodings: vec![],
             },
         );
-        transceiver
+        let receiver = transceiver
             .receiver_mut()
             .as_mut()
-            .expect("every transceiver has a receiver")
-            .set_codec_preferences(vec![codec(96, "video/VP8", "")]);
+            .expect("every transceiver has a receiver");
+        receiver.set_codec_preferences(vec![codec(96, "video/VP8", "")]);
+        receiver.set_receiving(true);
         transceiver
     }
 
@@ -1609,6 +1615,134 @@ mod stream_binding_tests {
             feed(&mut transceivers, &mut interceptor, 3000, 96, 1);
 
             assert!(recorder.bound_ssrcs().is_empty(), "{direction}");
+        }
+    }
+
+    /// A section turns to receiving with the remote offer, but its receiver has
+    /// no track until the answer is set. Media that arrives in between (the
+    /// offerer may send at once) opens nothing; the first packet after the
+    /// answer opens the offered track, once.
+    #[test]
+    fn media_before_the_answer_opens_no_stream_and_media_after_it_opens_the_offered_one() {
+        for (kind, mime_type, clock_rate, channels) in [
+            (RtpCodecKind::Audio, "audio/opus", 48_000, 2),
+            (RtpCodecKind::Video, "video/VP8", 90_000, 0),
+        ] {
+            let peer = || {
+                let mut media_engine = MediaEngine::default();
+                media_engine.register_default_codecs().expect("codecs");
+                RTCPeerConnectionBuilder::new()
+                    .with_media_engine(media_engine)
+                    .build(Instant::now())
+                    .expect("peer")
+            };
+            let (mut a, mut b) = (peer(), peer());
+            let ssrc = 1111;
+            a.add_track(MediaStreamTrack::new(
+                "stream".to_owned(),
+                "track".to_owned(),
+                "label".to_owned(),
+                kind,
+                vec![RTCRtpEncodingParameters {
+                    rtp_coding_parameters: coding(ssrc, None),
+                    codec: RTCRtpCodec {
+                        mime_type: mime_type.to_owned(),
+                        clock_rate,
+                        channels,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+            ))
+            .expect("add_track");
+            // Interceptors are bypassed until the handshake is done.
+            b.pipeline_context
+                .interceptor_handler_context
+                .is_dtls_handshake_complete = true;
+
+            // Receive-only first, so the answerer makes the transceiver.
+            a.rtp_transceivers[0].set_direction(RTCRtpTransceiverDirection::Recvonly);
+            let offer = a.create_offer(None).expect("offer");
+            a.set_local_description(Instant::now(), offer.clone())
+                .expect("local offer");
+            b.set_remote_description(Instant::now(), offer)
+                .expect("remote offer");
+            let answer = b.create_answer(None).expect("answer");
+            b.set_local_description(Instant::now(), answer.clone())
+                .expect("local answer");
+            a.set_remote_description(Instant::now(), answer)
+                .expect("remote answer");
+
+            // Then the offerer turns its sending on.
+            a.rtp_transceivers[0].set_direction(RTCRtpTransceiverDirection::Sendrecv);
+            let offer = a.create_offer(None).expect("offer");
+            b.set_remote_description(Instant::now(), offer)
+                .expect("remote offer");
+            assert!(b.rtp_transceivers[0].direction().has_recv());
+
+            let payload_type = b.rtp_transceivers[0]
+                .receiver()
+                .as_ref()
+                .expect("receiver")
+                .get_codec_preferences()
+                .iter()
+                .find(|codec| codec.rtp_codec.mime_type.eq_ignore_ascii_case(mime_type))
+                .expect("negotiated")
+                .payload_type;
+            // Feed one packet; what the application then sees: tracks opened,
+            // and packets by track and sequence number.
+            let mut arrive = |b: &mut RTCPeerConnection, sequence_number| {
+                b.get_interceptor_handler()
+                    .handle_read(TaggedRTCMessageInternal {
+                        now: Instant::now(),
+                        transport: TransportContext::default(),
+                        message: RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtp(
+                            rtp::Packet {
+                                header: rtp::Header {
+                                    payload_type,
+                                    sequence_number,
+                                    ssrc,
+                                    ..Default::default()
+                                },
+                                payload: Bytes::from_static(&[0xDE, 0xAD]),
+                            },
+                        ))),
+                    })
+                    .expect("handle_read");
+                let packets: Vec<_> = std::iter::from_fn(|| b.poll_read())
+                    .filter_map(|m| match m.message {
+                        RTCMessage::RtpPacket(id, packet) => {
+                            Some((id, packet.header.sequence_number))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let opened: Vec<_> = std::iter::from_fn(|| b.poll_event())
+                    .filter_map(|e| match e {
+                        RTCPeerConnectionEvent::OnTrack(RTCTrackEvent::OnOpen(init)) => {
+                            Some(init.track_id)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                (opened, packets)
+            };
+
+            assert_eq!(arrive(&mut b, 1), (vec![], vec![]), "{kind}: early");
+            assert!(b.pipeline_context.stats.inbound_rtp_streams.is_empty());
+
+            let answer = b.create_answer(None).expect("answer");
+            b.set_local_description(Instant::now(), answer)
+                .expect("local answer");
+            let track = "track".to_owned();
+            assert_eq!(
+                arrive(&mut b, 5),
+                (vec![track.clone()], vec![(track.clone(), 5)]),
+                "{kind}: the first packet after the answer"
+            );
+            assert_eq!(arrive(&mut b, 6), (vec![], vec![(track, 6)]), "{kind}");
+            let receiver = b.rtp_transceivers[0].receiver().as_ref().expect("receiver");
+            assert_eq!(receiver.track().kind(), kind);
         }
     }
 }
