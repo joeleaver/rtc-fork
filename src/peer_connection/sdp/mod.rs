@@ -459,7 +459,12 @@ pub(crate) fn get_rids(media: &MediaDescription) -> Vec<SimulcastRid> {
                 .as_ref()
                 .ok_or(Error::SimulcastRidParseErrorSyntaxIdDirSplit)
                 .and_then(SimulcastRid::try_from)
-                .map(|rid| rids.push(rid))
+                .map(|rid: SimulcastRid| {
+                    // A second line of the same name describes no further layer.
+                    if !rids.iter().any(|known: &SimulcastRid| known.id == rid.id) {
+                        rids.push(rid);
+                    }
+                })
             {
                 log::warn!("Failed to parse RID: {err}");
             }

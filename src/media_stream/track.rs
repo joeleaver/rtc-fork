@@ -14,9 +14,7 @@ use crate::media_stream::track_capabilities::MediaTrackCapabilities;
 use crate::media_stream::track_constraints::MediaTrackConstraints;
 use crate::media_stream::track_settings::MediaTrackSettings;
 use crate::media_stream::track_state::MediaStreamTrackState;
-use crate::rtp_transceiver::rtp_sender::{
-    RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
-};
+use crate::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpEncodingParameters, RtpCodecKind};
 use crate::rtp_transceiver::{RtpStreamId, SSRC};
 
 /// Unique identifier for a media stream track.
@@ -672,43 +670,6 @@ impl MediaStreamTrack {
         }
     }
 
-    /// Sets the codec for this track by ssrc (internal use only).
-    ///
-    /// # Parameters
-    ///
-    /// * `codec` - The new RTP codec configuration
-    ///
-    /// * `ssrc` - The new RTP SSRC
-    ///
-    /// # Return
-    ///
-    /// true: insert new entry if not found
-    ///
-    /// false: update entry when found
-    pub(crate) fn set_codec_by_ssrc(&mut self, codec: RTCRtpCodec, ssrc: SSRC) -> bool {
-        if let Some(coding) = self.codings.iter_mut().find(|coding| {
-            coding
-                .rtp_coding_parameters
-                .ssrc
-                .is_some_and(|t_ssrc| t_ssrc == ssrc)
-        }) {
-            coding.codec = codec;
-            false
-        } else {
-            self.codings.push(RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    rid: "".to_string(),
-                    ssrc: Some(ssrc),
-                    rtx: None,
-                    fec: None,
-                },
-                codec,
-                ..Default::default()
-            });
-            true
-        }
-    }
-
     pub(crate) fn get_codec_by_ssrc(&self, ssrc: SSRC) -> Option<&RTCRtpCodec> {
         self.codings
             .iter()
@@ -724,10 +685,6 @@ impl MediaStreamTrack {
     /// Returns the RTP encoding parameters (codings) configured for this track.
     pub fn codings(&self) -> &[RTCRtpEncodingParameters] {
         &self.codings
-    }
-
-    pub(crate) fn codings_mut(&mut self) -> &mut Vec<RTCRtpEncodingParameters> {
-        &mut self.codings
     }
 
     /// Replaces the track's RTP encoding parameters (codings).

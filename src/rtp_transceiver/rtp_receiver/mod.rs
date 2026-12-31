@@ -159,7 +159,6 @@
 
 pub(crate) mod internal;
 pub(crate) mod rtp_contributing_source;
-pub(crate) mod streams;
 
 use crate::media_stream::track::MediaStreamTrack;
 use crate::peer_connection::RTCPeerConnection;

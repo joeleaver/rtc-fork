@@ -5,6 +5,7 @@ use crate::peer_connection::handler::demuxer::DemuxerHandlerContext;
 use crate::peer_connection::handler::endpoint::EndpointHandlerContext;
 use crate::peer_connection::handler::interceptor::InterceptorHandlerContext;
 use crate::peer_connection::handler::srtp::SrtpHandlerContext;
+use crate::peer_connection::remote_streams::{Connection, Declares, Described, RemoteStreams};
 use crate::peer_connection::sdp::{
     MediaSection, PopulateSdpParams, add_candidates_to_media_descriptions, get_by_mid,
     get_peer_direction, get_rids, have_data_channel, is_ext_map_allow_mixed_set, is_rejected,
@@ -17,31 +18,18 @@ use crate::peer_connection::transport::ice::candidate::{
 };
 use crate::peer_connection::transport::ice::candidate_type::RTCIceCandidateType;
 use crate::peer_connection::transport::{RTCTransportId, TransportKind};
-use crate::rtp_transceiver::rtp_receiver::streams::{forget_streams, ssrcs_of, unbind_ssrc};
-use crate::rtp_transceiver::rtp_sender::RTCRtpCodec;
-use crate::rtp_transceiver::rtp_sender::rtp_coding_parameters::{
-    RTCRtpCodingParameters, RTCRtpFecParameters, RTCRtpRtxParameters,
+use crate::rtp_transceiver::rtp_sender::{
+    RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RTCRtpFecParameters,
+    RTCRtpRtxParameters,
 };
-use crate::rtp_transceiver::rtp_sender::rtp_encoding_parameters::RTCRtpEncodingParameters;
-use crate::rtp_transceiver::{PayloadType, RTCRtpTransceiverDirection, RTCRtpTransceiverId, SSRC};
+use crate::rtp_transceiver::{PayloadType, RTCRtpTransceiverDirection, RTCRtpTransceiverId};
 use crate::statistics::accumulator::IceCandidateAccumulator;
+use ::sdp::description::media::MediaDescription;
 use ::sdp::description::session::*;
 use ::sdp::util::ConnectionRole;
 use rand::RngExt;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-
-/// The codings of a received track whose codecs are not known until each stream's next packet
-/// names a payload type of the description just applied.
-fn undecided_codings(codings: &[RTCRtpCodingParameters]) -> Vec<RTCRtpEncodingParameters> {
-    codings
-        .iter()
-        .map(|coding| RTCRtpEncodingParameters {
-            rtp_coding_parameters: coding.clone(),
-            ..Default::default()
-        })
-        .collect()
-}
 
 impl RTCPeerConnection {
     pub(super) fn new(
@@ -201,6 +189,7 @@ impl RTCPeerConnection {
             pipeline_context,
             data_channels: DataChannelRegistry::new(),
             rtp_transceivers: Vec::new(),
+            remote_streams: RemoteStreams::default(),
             greater_mid: -1,
             sdp_origin: Origin::default(),
             last_offer: String::new(),
@@ -732,6 +721,29 @@ impl RTCPeerConnection {
         self.rtp_transceivers.len() - 1
     }
 
+    /// Stops a transceiver for good, and with it the streams received on its section.
+    pub(crate) fn stop_transceiver(&mut self, i: RTCRtpTransceiverId) -> Result<()> {
+        self.rtp_transceivers[i].stop(&self.media_engine, &mut self.interceptor)?;
+        self.with_remote_streams(|streams, connection| streams.stop(connection, i));
+        Ok(())
+    }
+
+    /// Changes the table of received streams, which acts on the rest of the connection.
+    pub(super) fn with_remote_streams(
+        &mut self,
+        change: impl FnOnce(&mut RemoteStreams, &mut Connection<'_>),
+    ) {
+        change(
+            &mut self.remote_streams,
+            &mut Connection {
+                transceivers: &mut self.rtp_transceivers,
+                media_engine: &self.media_engine,
+                interceptor: &mut self.interceptor,
+                stats: &mut self.pipeline_context.stats,
+            },
+        );
+    }
+
     /// Undoes the transceiver changes made by an offer/answer transaction that is being rolled
     /// back, as required by RFC 9429, Section 5.7.
     ///
@@ -760,8 +772,9 @@ impl RTCPeerConnection {
         for i in (0..self.rtp_transceivers.len()).rev() {
             let t = &self.rtp_transceivers[i];
             if t.created_by_remote_description() && t.sender().is_none() {
-                self.rtp_transceivers[i].stop(&self.media_engine, &mut self.interceptor)?;
+                self.stop_transceiver(i)?;
                 self.rtp_transceivers.remove(i);
+                self.remote_streams.section_removed(i);
             }
         }
 
@@ -924,156 +937,89 @@ impl RTCPeerConnection {
     pub(super) fn start_rtp(&mut self, remote_desc: RTCSessionDescription) -> Result<()> {
         self.start_rtp_senders()?;
 
-        // From here on, and not before, a stream the description does not
-        // declare may open on these sections (`bind_undeclared_ssrc`).
-        for transceiver in self.rtp_transceivers.iter_mut() {
-            let receiving = transceiver.direction().has_recv()
-                && transceiver
-                    .mid()
-                    .as_ref()
-                    .and_then(|mid| get_by_mid(mid.as_str(), &remote_desc))
-                    .is_some_and(|media| {
-                        !is_rejected(media)
-                            && !matches!(
-                                get_peer_direction(media),
-                                RTCRtpTransceiverDirection::Recvonly
-                                    | RTCRtpTransceiverDirection::Inactive
-                            )
-                    });
-            if let Some(receiver) = transceiver.receiver_mut() {
-                receiver.set_receiving(receiving);
-                if receiving {
-                    receiver.set_streams_declared(false); // unless it is found to, below
-                }
+        let mut described: Vec<Described> = self
+            .rtp_transceivers
+            .iter()
+            .map(|transceiver| {
+                let sends = |media: &&MediaDescription| {
+                    !is_rejected(media)
+                        && !matches!(
+                            get_peer_direction(media),
+                            RTCRtpTransceiverDirection::Recvonly
+                                | RTCRtpTransceiverDirection::Inactive
+                        )
+                };
+                let mid = transceiver.mid().as_ref();
+                mid.and_then(|mid| get_by_mid(mid.as_str(), &remote_desc))
+                    .filter(sends)
+                    .map_or_else(Described::default, |media| Described {
+                        receiving: transceiver.direction().has_recv(),
+                        declares: Declares::Nothing, // unless it is found to, below
+                        payload_types: media
+                            .media_name
+                            .formats
+                            .iter()
+                            .filter_map(|format| format.parse().ok())
+                            .collect(),
+                    })
+            })
+            .collect();
+
+        let mut claims = vec![];
+        let tracks = remote_desc
+            .parsed
+            .as_ref()
+            .map(track_details_from_sdp)
+            .unwrap_or_default();
+        for track in tracks {
+            let of_section = |t: &RTCRtpTransceiverInternal| t.mid().as_ref() == Some(&track.mid);
+            if let Some(section) = self
+                .rtp_transceivers
+                .iter()
+                .position(|t| !t.stopped() && of_section(t))
+            {
+                let ssrcs = [track.ssrc, track.rtx_ssrc, track.fec_ssrc];
+                claims.extend(ssrcs.into_iter().flatten().map(|ssrc| (ssrc, section)));
             }
-        }
 
-        let incoming_tracks = if let Some(parsed) = &remote_desc.parsed {
-            track_details_from_sdp(parsed)
-        } else {
-            vec![]
-        };
-
-        // An SSRC the description declares on one section is no longer another's.
-        for transceiver in self.rtp_transceivers.iter_mut() {
-            let mid = transceiver.mid().clone();
-            let Some(receiver) = transceiver.receiver_mut() else {
+            let id = self.remote_track_id(&track.mid, &track.track_id);
+            let Some(section) = self
+                .rtp_transceivers
+                .iter()
+                .position(|t| of_section(t) && track.kind == t.kind() && t.direction().has_recv())
+            else {
                 continue;
             };
-            let gone = receiver.retain_streams(|ssrc| {
-                !incoming_tracks.iter().any(|track| {
-                    Some(&track.mid) != mid.as_ref()
-                        && [track.ssrc, track.rtx_ssrc, track.fec_ssrc].contains(&Some(ssrc))
-                })
-            });
-            forget_streams(
-                &gone,
-                &mut self.interceptor,
-                &mut self.pipeline_context.stats,
-            );
+            let Some(receiver) = self.rtp_transceivers[section].receiver_mut() else {
+                continue;
+            };
+            receiver.set_described_track_id(track.track_id);
+            // Its codings are the table's to fill in, now with what the description names, and
+            // with the codecs once packets tell their payload types.
+            receiver.set_track(MediaStreamTrack::new(
+                track.stream_id,
+                id,
+                format!("remote-{}-{}", track.kind, math_rand_alpha(16)), //TODO:// Label
+                track.kind,
+                vec![],
+            ));
+            described[section].declares = if !track.rids.is_empty() {
+                Declares::Layers(track.rids)
+            } else if let Some(ssrc) = track.ssrc {
+                Declares::Stream {
+                    ssrc,
+                    rtx: track.rtx_ssrc,
+                    fec: track.fec_ssrc,
+                }
+            } else {
+                // Neither, which is allowed however many sections there are (RFC 9429 5.10).
+                Declares::Nothing
+            };
         }
 
-        for mut incoming_track in incoming_tracks.into_iter() {
-            let described_track_id = incoming_track.track_id;
-            incoming_track.track_id =
-                self.remote_track_id(&incoming_track.mid, &described_track_id);
-            if let Some(transceiver) = self.rtp_transceivers.iter_mut().find(|transceiver| {
-                transceiver.mid().as_ref() == Some(&incoming_track.mid)
-                    && incoming_track.kind == transceiver.kind()
-                    && transceiver.direction().has_recv()
-            }) && let Some(receiver) = transceiver.receiver_mut()
-            {
-                receiver.set_described_track_id(described_track_id);
-                receiver.set_streams_declared(
-                    !incoming_track.rids.is_empty() || incoming_track.ssrc.is_some(),
-                );
-                let before = receiver.get_coding_parameters().to_vec();
-                let mut receive_codings = vec![];
-                if !incoming_track.rids.is_empty() {
-                    // for incoming_track with rids, defer adding track until received the first RTP
-                    // packet with rtp header extension with "urn:ietf:params:rtp-hdrext:sdes:mid" and
-                    // "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id", so that endpoint handler can
-                    // map the unknown ssrc to m= line. Here, we should add a track but with 0 ssrc.
-                    // The reason is to provide stream_id and track_id information for later usage
-                    // when received the first RTP packet. So, it is placeholder here.
-                    // A layer the section had already keeps the streams it learned.
-                    for rid in incoming_track.rids {
-                        let known = receiver.streams_of_layer(&rid);
-                        if known.is_empty() {
-                            receive_codings.push(RTCRtpCodingParameters {
-                                rid,
-                                ssrc: None, // Defer receiver's track's ssrc until received the first RTP packet with mid/rid header extension in endpoint handler
-                                rtx: None,
-                                fec: None,
-                            });
-                        } else {
-                            receive_codings.extend(known);
-                        }
-                    }
-
-                    receiver.set_track(MediaStreamTrack::new(
-                        incoming_track.stream_id.clone(),
-                        incoming_track.track_id.clone(),
-                        format!("remote-{}-{}", incoming_track.kind, math_rand_alpha(16)), //TODO:// Label
-                        incoming_track.kind,
-                        undecided_codings(&receive_codings),
-                    ));
-                } else if let Some(ssrc) = incoming_track.ssrc {
-                    let rtp_coding_parameters = RTCRtpCodingParameters {
-                        rid: "".to_string(),
-                        ssrc: Some(ssrc),
-                        rtx: incoming_track
-                            .rtx_ssrc
-                            .map(|rtx_ssrc| RTCRtpRtxParameters { ssrc: rtx_ssrc }),
-                        fec: incoming_track
-                            .fec_ssrc
-                            .map(|fec_ssrc| RTCRtpFecParameters { ssrc: fec_ssrc }),
-                    };
-
-                    receive_codings.push(rtp_coding_parameters);
-
-                    receiver.set_track(MediaStreamTrack::new(
-                        incoming_track.stream_id,
-                        incoming_track.track_id,
-                        format!("remote-{}-{}", incoming_track.kind, math_rand_alpha(16)), //TODO:// Label
-                        incoming_track.kind,
-                        undecided_codings(&receive_codings),
-                    ));
-
-                    // Deliberately no `interceptor_remote_streams_op` here. It bound nothing: that
-                    // walks the track's codings and skips any whose codec does not resolve, and the
-                    // codec above is `Default::default()` — deferred until the first RTP packet
-                    // names a payload type. So the call read as "bound", always did nothing, and
-                    // the streams stayed unbound for the life of the connection.
-                    //
-                    // The bind happens once the codec is known, in the endpoint handler's
-                    // `find_track_id_by_ssrc`.
-                } else {
-                    // Neither SSRC nor rids declared, which is allowed however many sections
-                    // there are (RFC 9429 5.10). The track is named here; the first RTP packet
-                    // that belongs to the section gives it a coding (`bind_undeclared_ssrc`),
-                    // which it then keeps.
-                    receive_codings = receiver.streams_of_layer("");
-                    receiver.set_track(MediaStreamTrack::new(
-                        incoming_track.stream_id,
-                        incoming_track.track_id,
-                        format!("remote-{}-{}", incoming_track.kind, math_rand_alpha(16)), //TODO:// Label
-                        incoming_track.kind,
-                        undecided_codings(&receive_codings),
-                    ));
-                }
-
-                let kept: Vec<SSRC> = receive_codings.iter().flat_map(ssrcs_of).collect();
-                for ssrc in before.iter().flat_map(ssrcs_of) {
-                    if !kept.contains(&ssrc) {
-                        unbind_ssrc(&mut self.interceptor, ssrc);
-                        self.pipeline_context.stats.remove_inbound_rtp_stream(ssrc);
-                    }
-                }
-                receiver.set_coding_parameters(receive_codings);
-            }
-        }
-
+        self.with_remote_streams(|streams, connection| {
+            streams.describe(connection, described, &claims);
+        });
         Ok(())
     }
 

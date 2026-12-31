@@ -9,9 +9,7 @@ use crate::peer_connection::message::internal::{
 };
 
 use crate::media_stream::track::MediaStreamTrackId;
-use crate::peer_connection::configuration::media_engine::MIME_TYPE_RTX;
-use crate::rtp_transceiver::rtp_sender::rtp_codec::parse_rtx_apt;
-use crate::rtp_transceiver::rtp_sender::{RTCRtpCodecParameters, RTCRtpCodingParameters};
+use crate::peer_connection::remote_streams::RemoteStreams;
 use crate::rtp_transceiver::{PayloadType, SSRC, internal::RTCRtpTransceiverInternal};
 use crate::statistics::accumulator::RTCStatsAccumulator;
 use interceptor::Packet;
@@ -33,19 +31,22 @@ pub(crate) struct EndpointHandlerContext {
 /// The transmits queue is now stored in RTCPeerConnection and passed by reference
 pub(crate) struct EndpointHandler<'a> {
     ctx: &'a mut EndpointHandlerContext,
-    rtp_transceivers: &'a mut Vec<RTCRtpTransceiverInternal>,
+    rtp_transceivers: &'a [RTCRtpTransceiverInternal],
+    streams: &'a RemoteStreams,
     stats: &'a mut RTCStatsAccumulator,
 }
 
 impl<'a> EndpointHandler<'a> {
     pub(crate) fn new(
         ctx: &'a mut EndpointHandlerContext,
-        rtp_transceivers: &'a mut Vec<RTCRtpTransceiverInternal>,
+        rtp_transceivers: &'a [RTCRtpTransceiverInternal],
+        streams: &'a RemoteStreams,
         stats: &'a mut RTCStatsAccumulator,
     ) -> Self {
         EndpointHandler {
             ctx,
             rtp_transceivers,
+            streams,
             stats,
         }
     }
@@ -158,9 +159,11 @@ impl<'a> EndpointHandler<'a> {
         // (OSN), while keeping the timestamp/marker/extensions "as is". RTX
         // receive statistics are tracked upstream in the interceptor handler
         // (using the RTX SSRC), so they are not touched here.
-        if let Some((primary_ssrc, primary_payload_type)) =
-            self.rtx_primary_for(rtp_packet.header.ssrc, rtp_packet.header.payload_type)
-        {
+        if let Some((primary_ssrc, primary_payload_type)) = self.streams.retransmitted(
+            self.rtp_transceivers,
+            rtp_packet.header.ssrc,
+            rtp_packet.header.payload_type,
+        ) {
             let recovered = deencapsulate_rtx(&mut rtp_packet, primary_ssrc, primary_payload_type);
             if !recovered {
                 // RTX packet with no OSN header (e.g. a padding-only bandwidth-probe
@@ -287,52 +290,19 @@ impl<'a> EndpointHandler<'a> {
         Ok(())
     }
 
-    /// RFC 4588: resolves a retransmission (RTX) SSRC to the primary stream it repairs.
-    ///
-    /// Returns `(primary_ssrc, primary_payload_type)` when `rtx_ssrc` matches the
-    /// RTX SSRC of one of this endpoint's receive codings (declared via
-    /// `a=ssrc-group:FID <primary> <rtx>` in the remote SDP, RFC 5576). The
-    /// original payload type is resolved from the negotiated RTX codec's `apt=`
-    /// parameter, looked up by the packet's RTX `payload_type`. Returns `None`
-    /// (leaving the packet to be handled as a regular RTP packet) when the SSRC
-    /// is not a known RTX SSRC or the `apt` mapping cannot be resolved.
-    fn rtx_primary_for(
-        &self,
-        rtx_ssrc: SSRC,
-        rtx_payload_type: PayloadType,
-    ) -> Option<(SSRC, PayloadType)> {
-        self.rtp_transceivers.iter().find_map(|transceiver| {
-            let receiver = transceiver.receiver().as_ref()?;
-            resolve_rtx_primary(
-                receiver.get_coding_parameters(),
-                receiver.get_codec_preferences(),
-                rtx_ssrc,
-                rtx_payload_type,
-            )
-        })
-    }
-
-    // crosscheck with RTCPeerConnection::start_rtp, since remote tracks(RTCRtpCodingParameters) are added in it
-    //
-    // A pure lookup. Establishing a stream — resolving its codec from the arriving payload type,
-    // binding it to the interceptors, creating its accumulator and firing `OnTrack` — happens in
-    // `StreamEstablisher`, driven by the interceptor handler *before* the chain sees the packet.
-    // By the time a packet reaches here the SSRC is registered on the receiver's track, so all
-    // that is left is to name the track it belongs to.
+    // A pure lookup. Establishing a stream, from its codec to `OnTrack`, happened when the
+    // interceptor handler asked the same table (`RemoteStreams::arrive`), *before* the chain saw
+    // the packet. All that is left is to name the track of the section it belongs to.
     fn find_track_id(
         &self,
         ssrc: SSRC,
         rtp_header: Option<&rtp::Header>,
     ) -> Option<MediaStreamTrackId> {
-        if let Some(track_id) = self.rtp_transceivers.iter().find_map(|transceiver| {
-            let receiver = transceiver.receiver().as_ref()?;
-            receiver
-                .track()
-                .ssrcs()
-                .any(|track_ssrc| track_ssrc == ssrc)
-                .then(|| receiver.track().track_id().clone())
-        }) {
-            return Some(track_id);
+        if let Some(section) = self.streams.section_of(ssrc)
+            && let Some(transceiver) = self.rtp_transceivers.get(section)
+            && let Some(receiver) = transceiver.receiver()
+        {
+            return Some(receiver.track().track_id().clone());
         }
 
         // No receiver owns this ssrc. For inbound RTCP (no rtp_header) it may be feedback
@@ -361,49 +331,6 @@ impl<'a> EndpointHandler<'a> {
         );
         None
     }
-}
-
-/// RFC 4588: resolve a single receiver's coding/codec state to the primary
-/// stream that an RTX packet (`rtx_ssrc`, `rtx_payload_type`) repairs.
-///
-/// Returns `(primary_ssrc, primary_payload_type)` when `rtx_ssrc` is the RTX
-/// SSRC of one of `coding_parameters` (declared via `a=ssrc-group:FID <primary>
-/// <rtx>`, RFC 5576) and the original payload type can be resolved from the
-/// matching RTX codec's `apt=` parameter (looked up by `rtx_payload_type`).
-/// Returns `None` when the SSRC is not a known RTX SSRC or the `apt` mapping
-/// cannot be resolved.
-pub(crate) fn resolve_rtx_primary(
-    coding_parameters: &[RTCRtpCodingParameters],
-    codec_preferences: &[RTCRtpCodecParameters],
-    rtx_ssrc: SSRC,
-    rtx_payload_type: PayloadType,
-) -> Option<(SSRC, PayloadType)> {
-    // Associate the RTX SSRC with its primary stream via the FID group recorded
-    // in the coding parameters.
-    let primary_ssrc =
-        coding_parameters
-            .iter()
-            .find_map(|coding| match (&coding.rtx, coding.ssrc) {
-                (Some(rtx), Some(primary_ssrc)) if rtx.ssrc == rtx_ssrc => Some(primary_ssrc),
-                _ => None,
-            })?;
-
-    // Resolve the original payload type from the negotiated RTX codec's `apt=`
-    // parameter.
-    let primary_payload_type = codec_preferences.iter().find_map(|codec| {
-        if codec.payload_type == rtx_payload_type
-            && codec
-                .rtp_codec
-                .mime_type
-                .eq_ignore_ascii_case(MIME_TYPE_RTX)
-        {
-            parse_rtx_apt(&codec.rtp_codec.sdp_fmtp_line)
-        } else {
-            None
-        }
-    })?;
-
-    Some((primary_ssrc, primary_payload_type))
 }
 
 /// RFC 4588 §4: recover the original RTP packet carried inside an RTX packet.
@@ -442,94 +369,12 @@ fn deencapsulate_rtx(
 #[cfg(test)]
 mod rtx_test {
     use super::{
-        EndpointHandler, EndpointHandlerContext, Instant, Packet, RTCMessageInternal,
-        RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpTransceiverInternal, RTPMessage,
-        TrackPacket, TransportContext, deencapsulate_rtx, resolve_rtx_primary,
+        EndpointHandler, EndpointHandlerContext, Instant, Packet, RTCMessageInternal, RTPMessage,
+        TrackPacket, TransportContext, deencapsulate_rtx,
     };
-    use crate::media_stream::track::MediaStreamTrack;
-    use crate::rtp_transceiver::rtp_sender::{
-        RTCRtpCodec, RTCRtpEncodingParameters, RTCRtpRtxParameters, RtpCodecKind,
-    };
-    use crate::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
-    use crate::statistics::accumulator::RTCStatsAccumulator;
+    use crate::peer_connection::remote_streams::test_support::{Table, codec, declared};
     use bytes::Bytes;
     use shared::TransportProtocol;
-
-    fn coding(primary_ssrc: u32, rtx_ssrc: Option<u32>) -> RTCRtpCodingParameters {
-        RTCRtpCodingParameters {
-            rid: String::new(),
-            ssrc: Some(primary_ssrc),
-            rtx: rtx_ssrc.map(|ssrc| RTCRtpRtxParameters { ssrc }),
-            fec: None,
-        }
-    }
-
-    fn codec(payload_type: u8, mime_type: &str, fmtp: &str) -> RTCRtpCodecParameters {
-        RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: mime_type.to_owned(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: fmtp.to_owned(),
-                rtcp_feedback: vec![],
-            },
-            payload_type,
-        }
-    }
-
-    #[test]
-    fn resolves_rtx_ssrc_to_primary_and_apt() {
-        let codings = [coding(1000, Some(2000))];
-        let prefs = [codec(96, "video/VP8", ""), codec(97, "video/rtx", "apt=96")];
-        assert_eq!(
-            resolve_rtx_primary(&codings, &prefs, 2000, 97),
-            Some((1000, 96))
-        );
-    }
-
-    #[test]
-    fn selects_the_correct_primary_among_several_codings() {
-        let codings = [coding(1000, Some(2000)), coding(1001, Some(2001))];
-        let prefs = [
-            codec(97, "video/rtx", "apt=96"),
-            codec(99, "video/rtx", "apt=98"),
-        ];
-        assert_eq!(
-            resolve_rtx_primary(&codings, &prefs, 2001, 99),
-            Some((1001, 98))
-        );
-    }
-
-    #[test]
-    fn unknown_rtx_ssrc_is_not_resolved() {
-        let codings = [coding(1000, Some(2000))];
-        let prefs = [codec(97, "video/rtx", "apt=96")];
-        // 2000 is the only RTX SSRC: an unknown SSRC (9999) and the primary's own
-        // SSRC (1000) must not be mistaken for RTX.
-        assert_eq!(resolve_rtx_primary(&codings, &prefs, 9999, 97), None);
-        assert_eq!(resolve_rtx_primary(&codings, &prefs, 1000, 97), None);
-    }
-
-    #[test]
-    fn coding_without_rtx_pairing_is_not_resolved() {
-        // rid-based / undeclared codings carry no rtx SSRC (rtx: None).
-        let codings = [coding(1000, None)];
-        let prefs = [codec(97, "video/rtx", "apt=96")];
-        assert_eq!(resolve_rtx_primary(&codings, &prefs, 2000, 97), None);
-    }
-
-    #[test]
-    fn missing_or_mismatched_rtx_codec_pref_is_not_resolved() {
-        let codings = [coding(1000, Some(2000))];
-        // No codec preference at the RTX payload type.
-        assert_eq!(resolve_rtx_primary(&codings, &[], 2000, 97), None);
-        // Payload type present but it is not an RTX codec.
-        let non_rtx = [codec(97, "video/VP8", "")];
-        assert_eq!(resolve_rtx_primary(&codings, &non_rtx, 2000, 97), None);
-        // RTX codec present but without a parseable apt.
-        let no_apt = [codec(97, "video/rtx", "")];
-        assert_eq!(resolve_rtx_primary(&codings, &no_apt, 2000, 97), None);
-    }
 
     // RFC 4588 §4: the RTX payload is [OSN (2 bytes, big-endian)][original payload].
     #[test]
@@ -595,55 +440,6 @@ mod rtx_test {
         assert!(!deencapsulate_rtx(&mut packet, 1, 96));
     }
 
-    // Builds a video receive transceiver whose primary stream is paired with an
-    // RTX stream via the FID group, matching what start_rtp sets up for an
-    // `a=ssrc-group:FID` offer. The primary SSRC already has a (non-empty) codec
-    // so find_track_id resolves it directly.
-    fn rtx_receiver_transceiver(
-        primary_ssrc: u32,
-        rtx_ssrc: u32,
-        primary_pt: u8,
-        rtx_pt: u8,
-    ) -> RTCRtpTransceiverInternal {
-        let mut transceiver = RTCRtpTransceiverInternal::new(
-            RtpCodecKind::Video,
-            None,
-            RTCRtpTransceiverInit {
-                direction: RTCRtpTransceiverDirection::Recvonly,
-                streams: vec![],
-                send_encodings: vec![],
-            },
-        );
-
-        let receiver = transceiver.receiver_mut().as_mut().unwrap();
-        receiver.set_coding_parameters(vec![coding(primary_ssrc, Some(rtx_ssrc))]);
-        receiver.set_codec_preferences(vec![
-            codec(primary_pt, "video/VP8", ""),
-            codec(rtx_pt, "video/rtx", &format!("apt={primary_pt}")),
-        ]);
-        receiver.set_track(MediaStreamTrack::new(
-            "stream".to_string(),
-            "track".to_string(),
-            "label".to_string(),
-            RtpCodecKind::Video,
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: coding(primary_ssrc, Some(rtx_ssrc)),
-                active: true,
-                codec: RTCRtpCodec {
-                    mime_type: "video/VP8".to_owned(),
-                    clock_rate: 90000,
-                    channels: 0,
-                    sdp_fmtp_line: String::new(),
-                    rtcp_feedback: vec![],
-                },
-                max_bitrate: 0,
-                max_framerate: None,
-                scale_resolution_down_by: None,
-            }],
-        ));
-        transceiver
-    }
-
     fn test_transport() -> TransportContext {
         TransportContext {
             local_addr: "127.0.0.1:5000".parse().unwrap(),
@@ -656,13 +452,11 @@ mod rtx_test {
     #[test]
     fn handle_rtp_message_deencapsulates_and_dispatches_rtx() {
         let (primary_ssrc, rtx_ssrc, primary_pt, rtx_pt) = (1000u32, 2000u32, 96u8, 97u8);
-        let mut transceivers = vec![rtx_receiver_transceiver(
-            primary_ssrc,
-            rtx_ssrc,
-            primary_pt,
-            rtx_pt,
-        )];
-        let mut stats = RTCStatsAccumulator::new();
+        let mut table = Table::new(vec![vec![
+            codec(primary_pt, "video/VP8", ""),
+            codec(rtx_pt, "video/rtx", &format!("apt={primary_pt}")),
+        ]]);
+        table.describe(vec![declared(primary_ssrc, Some(rtx_ssrc), None)]);
         let mut ctx = EndpointHandlerContext::default();
 
         // RTX packet on the RTX SSRC: payload = [OSN=42][media 0xDE 0xAD].
@@ -679,7 +473,12 @@ mod rtx_test {
         };
 
         {
-            let mut handler = EndpointHandler::new(&mut ctx, &mut transceivers, &mut stats);
+            let mut handler = EndpointHandler::new(
+                &mut ctx,
+                &table.transceivers,
+                &table.streams,
+                &mut table.stats,
+            );
             handler
                 .handle_rtp_message(Instant::now(), test_transport(), rtx_packet)
                 .expect("handle_rtp_message");
@@ -709,13 +508,11 @@ mod rtx_test {
     #[test]
     fn handle_rtp_message_drops_rtx_probe_packet() {
         let (primary_ssrc, rtx_ssrc, primary_pt, rtx_pt) = (1000u32, 2000u32, 96u8, 97u8);
-        let mut transceivers = vec![rtx_receiver_transceiver(
-            primary_ssrc,
-            rtx_ssrc,
-            primary_pt,
-            rtx_pt,
-        )];
-        let mut stats = RTCStatsAccumulator::new();
+        let mut table = Table::new(vec![vec![
+            codec(primary_pt, "video/VP8", ""),
+            codec(rtx_pt, "video/rtx", &format!("apt={primary_pt}")),
+        ]]);
+        table.describe(vec![declared(primary_ssrc, Some(rtx_ssrc), None)]);
         let mut ctx = EndpointHandlerContext::default();
 
         // A padding-only probe on the RTX SSRC: payload shorter than the OSN.
@@ -729,7 +526,12 @@ mod rtx_test {
         };
 
         {
-            let mut handler = EndpointHandler::new(&mut ctx, &mut transceivers, &mut stats);
+            let mut handler = EndpointHandler::new(
+                &mut ctx,
+                &table.transceivers,
+                &table.streams,
+                &mut table.stats,
+            );
             handler
                 .handle_rtp_message(Instant::now(), test_transport(), probe)
                 .expect("handle_rtp_message");
