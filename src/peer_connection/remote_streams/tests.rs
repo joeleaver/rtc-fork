@@ -32,6 +32,10 @@ struct Meant {
     mid: String,
     codecs: Vec<PayloadType>,
     receiving: bool,
+    /// The peer has been told that it may send here, and has not heard otherwise.
+    sends: bool,
+    /// The open offer lets the peer send here.
+    offered: bool,
     stopped: bool,
     declares: Declares,
 }
@@ -41,8 +45,8 @@ struct Meant {
 struct Oracle {
     sections: Vec<Meant>,
     owner: BTreeMap<SSRC, usize>,
-    /// The sections that ever sent a payload type.
-    senders: BTreeMap<PayloadType, BTreeSet<usize>>,
+    /// The streams of stopped sections that nothing has named since.
+    ended: BTreeSet<SSRC>,
 }
 
 struct Sent {
@@ -64,11 +68,14 @@ impl Oracle {
             let named = |s: &&Meant| !s.stopped && s.mid == *mid;
             self.sections.iter().find(named)?
         } else {
-            let senders = self.senders.get(&sent.payload_type)?;
-            if senders.len() != 1 || !negotiated {
+            let mut senders = self.sections.iter().filter(|s| {
+                (s.sends || (!negotiated && s.offered)) && s.codecs.contains(&sent.payload_type)
+            });
+            let section = senders.next()?;
+            if senders.next().is_some() || self.ended.contains(&sent.ssrc) {
                 return None;
             }
-            self.section(*senders.first()?)?
+            section
         };
         let fits = match &section.declares {
             Declares::Nothing => true,
@@ -106,6 +113,7 @@ impl Oracle {
         }
         self.owner.remove(&ssrc);
         let section = self.takes(sent, negotiated)?;
+        self.ended.remove(&ssrc);
         self.owner.insert(ssrc, section);
         Some(section)
     }
@@ -148,6 +156,8 @@ impl Run {
             mid: mid.clone(),
             codecs: codecs.iter().map(|codec| codec.payload_type).collect(),
             receiving: false,
+            sends: false,
+            offered: false,
             stopped: false,
             declares: Declares::Nothing,
         });
@@ -159,8 +169,14 @@ impl Run {
         let mut sections = vec![];
         let mut claimed = BTreeMap::new();
         for i in 0..self.oracle.sections.len() {
-            if self.oracle.sections[i].stopped || self.random.one_in(5) {
-                self.oracle.sections[i].receiving = false;
+            let section = &mut self.oracle.sections[i];
+            if section.stopped && section.sends && self.random.one_in(3) {
+                sections.push(Some(Declares::Nothing)); // an answer from before the stop
+                continue;
+            }
+            if section.stopped || self.random.one_in(5) {
+                section.receiving = false;
+                section.sends = false;
                 sections.push(None);
                 continue;
             }
@@ -180,11 +196,8 @@ impl Run {
             };
             let section = &mut self.oracle.sections[i];
             section.receiving = true;
+            section.sends = true;
             section.declares = declares.clone();
-            for payload_type in &section.codecs {
-                let senders = self.oracle.senders.entry(*payload_type).or_default();
-                senders.insert(section.id);
-            }
             if let Declares::Stream { ssrc, rtx, fec } = declares {
                 for ssrc in [Some(ssrc), rtx, fec].into_iter().flatten() {
                     claimed.entry(ssrc).or_insert(section.id);
@@ -192,8 +205,31 @@ impl Run {
             }
             sections.push(Some(declares));
         }
+        self.oracle.ended.retain(|ssrc| !claimed.contains_key(ssrc));
         self.oracle.owner.extend(claimed);
         self.table.describe_with(sections);
+    }
+
+    fn offer(&mut self) {
+        let mut offered = vec![];
+        for (i, section) in self.oracle.sections.iter_mut().enumerate() {
+            section.offered = !section.stopped && self.random.one_in(2);
+            if section.offered {
+                offered.push(i);
+            }
+        }
+        self.table.offer(&offered);
+    }
+
+    fn stop(&mut self, section: usize) {
+        for ssrc in self.table.ssrcs() {
+            if self.table.streams.section_of(ssrc) == Some(section) {
+                self.oracle.ended.insert(ssrc);
+            }
+        }
+        self.table.stop(section);
+        self.oracle.sections[section].stopped = true;
+        self.oracle.sections[section].receiving = false;
     }
 
     fn packet(&mut self) {
@@ -241,9 +277,7 @@ impl Run {
             4 | 5 if sections < 5 => self.add_section(),
             6 => {
                 let section = self.random.below(sections);
-                self.table.stop(section);
-                self.oracle.sections[section].stopped = true;
-                self.oracle.sections[section].receiving = false;
+                self.stop(section);
             }
             7 | 8 => {
                 let section = self.random.below(sections);
@@ -252,7 +286,8 @@ impl Run {
                     self.oracle.sections.remove(section);
                 }
             }
-            9..=11 => self.table.negotiated = !self.table.negotiated,
+            9 | 10 => self.offer(),
+            11 => self.table.negotiated = true, // rolled back
             _ => self.packet(),
         }
 
@@ -369,16 +404,18 @@ fn late_packets_of_a_stopped_section_are_nobodys() {
     assert_eq!(table.deliver(&packet(3, 96, 2, None, None)), Some(2));
 }
 
-/// The payload type alone tells nothing while an offer is open, since the section that is to come
-/// may send it too.
+/// A payload type tells the section when one section alone may be sent it. Those are the ones set
+/// up to receive it, and those an open offer adds (RFC 8843 9.2).
 #[test]
 fn a_payload_type_tells_the_section_only_when_it_is_certain() {
     let mut table = Table::new(vec![video_codecs()]);
     table.describe(vec![Declares::Nothing]);
-    table.negotiated = false;
-    assert_eq!(table.deliver(&packet(1, 96, 1, None, None)), None);
-    table.negotiated = true;
-    assert_eq!(table.deliver(&packet(1, 96, 2, None, None)), Some(0));
+    // An open offer that has no other section for it changes nothing.
+    for offered in [&[][..], &[0]] {
+        table.offer(offered);
+        let ssrc = 10 + offered.len() as SSRC;
+        assert_eq!(table.deliver(&packet(ssrc, 96, 1, None, None)), Some(0));
+    }
     // A retransmission or FEC packet opens nothing, whatever it names.
     for payload_type in [97, 98] {
         assert_eq!(table.deliver(&packet(2, payload_type, 1, None, None)), None);
@@ -389,12 +426,20 @@ fn a_payload_type_tells_the_section_only_when_it_is_certain() {
     }
 
     table.add_section(video_codecs());
-    table.describe(vec![Declares::Nothing, Declares::Nothing]);
+    table.offer(&[0, 1]);
     assert_eq!(table.deliver(&packet(3, 96, 1, None, None)), None);
-    // Nor when the second one pauses: the packet may still be its.
-    table.describe_with(vec![Some(Declares::Nothing), None]);
+    table.describe(vec![Declares::Nothing, Declares::Nothing]);
     assert_eq!(table.deliver(&packet(3, 96, 2, None, None)), None);
-    assert_eq!(table.deliver(&packet(1, 96, 3, None, None)), Some(0));
+    assert_eq!(table.deliver(&packet(4, 96, 1, Some(b"1"), None)), Some(1));
+    // The far side sends on a section that is stopped here until it has answered.
+    table.stop(1);
+    assert_eq!(table.deliver(&packet(3, 96, 3, None, None)), None);
+    table.describe(vec![Declares::Nothing, Declares::Nothing]);
+    assert_eq!(table.deliver(&packet(3, 96, 4, None, None)), None);
+    // Then the other is alone, but not with the streams the stopped one had.
+    table.describe_with(vec![Some(Declares::Nothing), None]);
+    assert_eq!(table.deliver(&packet(3, 96, 5, None, None)), Some(0));
+    assert_eq!(table.deliver(&packet(4, 96, 2, None, None)), None);
 }
 
 /// A stream goes to the section its latest packet names, and a late packet that names the section

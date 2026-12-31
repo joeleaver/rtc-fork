@@ -213,7 +213,8 @@ impl Table {
         self.describe_with(sections.into_iter().map(Some).collect());
     }
 
-    /// The same, with `None` for a section that does not receive.
+    /// The same, with `None` for a section that does not receive. A stopped one may be there still,
+    /// when the far side did not know yet.
     pub(crate) fn describe_with(&mut self, sections: Vec<Option<Declares>>) {
         let mut claims = vec![];
         let mut described = vec![];
@@ -221,7 +222,9 @@ impl Table {
             let receiver = self.transceivers[section].receiver().as_ref();
             let codecs = receiver.expect("receiver").get_codec_preferences();
             let payload_types = codecs.iter().map(|codec| codec.payload_type).collect();
-            if let Some(Declares::Stream { ssrc, rtx, fec }) = &declares {
+            let sections = &self.streams.sections;
+            let stopped = sections.get(section).is_some_and(|s| s.stopped);
+            if !stopped && let Some(Declares::Stream { ssrc, rtx, fec }) = &declares {
                 let ssrcs = [Some(*ssrc), *rtx, *fec];
                 claims.extend(ssrcs.into_iter().flatten().map(|ssrc| (ssrc, section)));
             }
@@ -235,6 +238,20 @@ impl Table {
             });
         }
         self.change(|streams, c| streams.describe(c, described, &claims));
+        self.negotiated = true;
+    }
+
+    /// Opens an offer by which the far side may send on these sections.
+    pub(crate) fn offer(&mut self, sections: &[usize]) {
+        let sections: Vec<_> = sections
+            .iter()
+            .map(|section| {
+                let codecs = codecs_of(&self.transceivers, *section).iter();
+                (*section, codecs.map(|codec| codec.payload_type).collect())
+            })
+            .collect();
+        self.streams.offer(&sections);
+        self.negotiated = false;
     }
 
     pub(crate) fn arrive(&mut self, header: &rtp::Header) -> Arrival {
@@ -262,6 +279,7 @@ impl Table {
         self.stop(section);
         self.transceivers.remove(section);
         self.streams.section_removed(section);
+        self.negotiated = true;
     }
 
     pub(crate) fn close(&mut self) {

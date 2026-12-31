@@ -198,6 +198,41 @@ fn undeclared_streams_open_on_the_section_they_name() {
     }
 }
 
+/// Media without a MID is heard while an offer is open, unless that offer adds a section that may
+/// be sent the same payload type (rinch #3989).
+#[test]
+fn an_open_offer_loses_no_media_it_leaves_certain() {
+    for (kind, mime_type) in [
+        (RtpCodecKind::Audio, "audio/opus"),
+        (RtpCodecKind::Video, "video/VP8"),
+    ] {
+        let (mut a, mut b) = call(&[("track", kind)]);
+        answer(&mut b, &undeclared_offer(&mut a));
+        let payload_type = payload_type(&b, 0, mime_type);
+        let offer = |b: &mut RTCPeerConnection| {
+            let offer = b.create_offer(None).expect("offer");
+            b.set_local_description(Instant::now(), offer)
+                .expect("local offer");
+        };
+        let track = Some("track".to_owned());
+        b.create_data_channel("data", None).expect("channel");
+        offer(&mut b);
+        assert_eq!(receive(&mut b, 1, payload_type, &[]).0, track, "{kind}");
+        let rollback = RTCSessionDescription::rollback(None).expect("rollback");
+        b.set_local_description(Instant::now(), rollback)
+            .expect("rolled back");
+
+        // A video section takes nothing from the audio one, but it does from another video one.
+        b.add_transceiver_from_kind(RtpCodecKind::Video, None)
+            .expect("transceiver");
+        offer(&mut b);
+        let certain = kind == RtpCodecKind::Audio;
+        let delivered = receive(&mut b, 2, payload_type, &[]).0;
+        assert_eq!(delivered, track.clone().filter(|_| certain), "{kind}");
+        assert_eq!(receive(&mut b, 1, payload_type, &[]).0, track, "{kind}");
+    }
+}
+
 /// What a section has learned outlives a renegotiation and a pause, since the sender does not
 /// name the section again. It goes when the section does (rinch #3989).
 #[test]

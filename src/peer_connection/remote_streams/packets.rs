@@ -4,7 +4,7 @@ use super::*;
 
 impl RemoteStreams {
     /// A packet arrived, and the interceptors are to see it next. `negotiated` is whether the
-    /// applied descriptions are the latest there are, so no offer is open.
+    /// applied descriptions are the latest there are; otherwise the latest offer is open.
     ///
     /// A stream opens with the first packet whose payload type tells its codec, and again after
     /// each description, which may have renamed its track.
@@ -112,7 +112,8 @@ impl RemoteStreams {
             self.release_unheard(c, section, None);
         }
 
-        self.streams.insert(
+        self.ended.retain(|ended| *ended != header.ssrc);
+        self.insert(
             header.ssrc,
             Stream {
                 section,

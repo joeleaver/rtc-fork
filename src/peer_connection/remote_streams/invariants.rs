@@ -11,6 +11,7 @@ impl RemoteStreams {
         for (ssrc, stream) in &self.streams {
             let section = &self.sections[stream.section];
             assert!(!section.stopped, "{ssrc}: its section has stopped");
+            assert!(section.streams.contains(ssrc), "{ssrc}: its section");
             match &stream.role {
                 Role::Repair { of, flow } => {
                     let repaired = self
@@ -51,6 +52,9 @@ impl RemoteStreams {
                 }
             }
         }
+        let listed: usize = self.sections.iter().map(|s| s.streams.len()).sum();
+        assert_eq!(listed, self.streams.len(), "sections list streams");
+        assert!(self.ended.len() <= MAX_ENDED);
         for (i, section) in self.sections.iter().enumerate() {
             assert!(!(section.stopped && section.receiving), "section {i}");
             let mut layers = BTreeMap::new();

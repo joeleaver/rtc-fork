@@ -9,7 +9,7 @@ use crate::peer_connection::remote_streams::{Connection, Declares, Described, Re
 use crate::peer_connection::sdp::{
     MediaSection, PopulateSdpParams, add_candidates_to_media_descriptions, get_by_mid,
     get_peer_direction, get_rids, have_data_channel, is_ext_map_allow_mixed_set, is_rejected,
-    rtp_extensions_from_media_description, track_details_from_sdp,
+    payload_types, rtp_extensions_from_media_description, track_details_from_sdp,
 };
 use crate::peer_connection::state::signaling_state::check_next_signaling_state;
 use crate::peer_connection::transport::dtls::state::RTCDtlsTransportState;
@@ -28,8 +28,8 @@ use ::sdp::description::media::MediaDescription;
 use ::sdp::description::session::*;
 use ::sdp::util::ConnectionRole;
 use rand::RngExt;
-use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
 
 impl RTCPeerConnection {
     pub(super) fn new(
@@ -652,6 +652,9 @@ impl RTCPeerConnection {
         match next_state {
             Ok(next_state) => {
                 self.signaling_state = next_state;
+                if sd.sdp_type == RTCSdpType::Offer {
+                    self.open_offer(sd, op);
+                }
                 let reached_stable = self.signaling_state == RTCSignalingState::Stable;
                 if reached_stable {
                     self.is_negotiation_ongoing = false;
@@ -742,6 +745,35 @@ impl RTCPeerConnection {
                 stats: &mut self.pipeline_context.stats,
             },
         );
+    }
+
+    /// Tells the table of received streams what the far side may send by the offer `sd`, which is
+    /// ours when `op` sets the local description. Its sections may receive before it is answered.
+    fn open_offer(&mut self, sd: &RTCSessionDescription, op: StateChangeOp) {
+        let far_side_sends = |media: &&MediaDescription| {
+            let direction = get_peer_direction(media);
+            !is_rejected(media)
+                && match op {
+                    _ if direction == RTCRtpTransceiverDirection::Unspecified => true, // sendrecv
+                    StateChangeOp::SetLocal => direction.has_recv(),
+                    StateChangeOp::SetRemote => direction.has_send(),
+                }
+        };
+        let sections: Vec<_> = sd
+            .parsed
+            .iter()
+            .flat_map(|parsed| &parsed.media_descriptions)
+            .enumerate()
+            .filter(|(_, media)| far_side_sends(media))
+            .map(|(i, media)| {
+                let known = self.rtp_transceivers.iter().position(|t| {
+                    !t.stopped() && t.mid().is_some() && t.mid().as_ref() == get_mid_value(media)
+                });
+                let section = known.unwrap_or(self.rtp_transceivers.len() + i);
+                (section, payload_types(media))
+            })
+            .collect();
+        self.remote_streams.offer(&sections);
     }
 
     /// Undoes the transceiver changes made by an offer/answer transaction that is being rolled
@@ -937,6 +969,17 @@ impl RTCPeerConnection {
     pub(super) fn start_rtp(&mut self, remote_desc: RTCSessionDescription) -> Result<()> {
         self.start_rtp_senders()?;
 
+        // The sections of the description by name, of two the first.
+        let mut sections = HashMap::new();
+        let parsed = remote_desc.parsed.iter();
+        for media in parsed.flat_map(|parsed| &parsed.media_descriptions) {
+            if let Some(mid) = get_mid_value(media) {
+                sections.entry(mid.as_str()).or_insert(media);
+            }
+        }
+        let live = self.rtp_transceivers.iter().filter(|t| !t.stopped());
+        let live: HashSet<String> = live.filter_map(|t| t.mid().clone()).collect();
+
         let mut described: Vec<Described> = self
             .rtp_transceivers
             .iter()
@@ -949,18 +992,25 @@ impl RTCPeerConnection {
                                 | RTCRtpTransceiverDirection::Inactive
                         )
                 };
+                let stopped = transceiver.stopped();
+                // What was agreed, or is wanted: the direction may have been set again since the
+                // offer. The far side has not heard yet of a transceiver stopped since then.
+                let may_be_sent = stopped
+                    || transceiver.direction().has_recv()
+                    || transceiver.current_direction().has_recv();
                 let mid = transceiver.mid().as_ref();
-                mid.and_then(|mid| get_by_mid(mid.as_str(), &remote_desc))
+                // The name of a stopped transceiver may be another's by now.
+                mid.filter(|mid| !stopped || !live.contains(*mid))
+                    .and_then(|mid| sections.get(mid.as_str()).copied())
                     .filter(sends)
                     .map_or_else(Described::default, |media| Described {
                         receiving: transceiver.direction().has_recv(),
                         declares: Declares::Nothing, // unless it is found to, below
-                        payload_types: media
-                            .media_name
-                            .formats
-                            .iter()
-                            .filter_map(|format| format.parse().ok())
-                            .collect(),
+                        payload_types: if may_be_sent {
+                            payload_types(media)
+                        } else {
+                            vec![]
+                        },
                     })
             })
             .collect();

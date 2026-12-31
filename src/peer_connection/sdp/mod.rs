@@ -1068,6 +1068,12 @@ pub(crate) fn is_rejected(media: &MediaDescription) -> bool {
     media.media_name.port.value == 0 && media.attribute("bundle-only").is_none()
 }
 
+/// The payload types a section lists.
+pub(crate) fn payload_types(media: &MediaDescription) -> Vec<PayloadType> {
+    let formats = media.media_name.formats.iter();
+    formats.filter_map(|format| format.parse().ok()).collect()
+}
+
 pub(crate) struct PopulateSdpParams {
     pub(crate) media_description_fingerprint: bool,
     pub(crate) is_ice_lite: bool,

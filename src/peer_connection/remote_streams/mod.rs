@@ -12,10 +12,14 @@
 //! - **Learned by MID** (RFC 8843 9.2): the packet names a section whose description names no
 //!   SSRC, and, when it names layers, one of those. A packet that names another section later
 //!   moves the stream, unless it is older than one already heard.
-//! - **Learned by payload type** (RFC 8843 9.2): only when a single section has *ever* been
-//!   described as sending that payload type, and no offer is open. Otherwise it is a guess, as
-//!   the packet may be a late one of a section that paused or ended, or an early one of a section
-//!   not answered yet; the packet is then nobody's.
+//! - **Learned by payload type** (RFC 8843 9.2): only when a single section may be sent that
+//!   payload type. Those are the sections the applied descriptions set up to receive it and,
+//!   while an offer is open, those it would set up, as their media may be ahead of the answer. A
+//!   section stopped here counts until a description is applied that has it no more, as the far
+//!   side sends until then. With several, the packet is nobody's.
+//!
+//!   The streams of a section that has stopped are remembered ([`MAX_ENDED`]), and a late packet
+//!   of one is not learned this way.
 //!
 //! # Ways out
 //!
@@ -39,7 +43,8 @@
 //! 4. A layer has at most [`MAX_LAYER_STREAMS`] streams and a section [`MAX_SECTION_STREAMS`].
 //! 5. The interceptors are bound to an entry of the table or to none: each binding is held by the
 //!    media stream it belongs to and is undone with it.
-//! 6. The tracks' codings and the inbound statistics hold no SSRC that is not a media entry here.
+//! 6. Each section lists the SSRCs of its entries, and no others.
+//! 7. The tracks' codings and the inbound statistics hold no SSRC that is not a media entry here.
 
 #[cfg(test)]
 mod call_tests;
@@ -71,7 +76,7 @@ use crate::statistics::accumulator::RTCStatsAccumulator;
 use bytes::Bytes;
 use interceptor::{Interceptor, StreamInfo};
 use naming::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// How many learned streams a layer keeps (a section without layers is one). A sender uses one at
 /// a time, and two for a moment when it changes its SSRC; the rest is room for one that goes back
@@ -80,6 +85,9 @@ pub(crate) const MAX_LAYER_STREAMS: usize = 16;
 
 /// How many learned streams a section keeps over all its layers, and how many layers.
 pub(crate) const MAX_SECTION_STREAMS: usize = 64;
+
+/// How many streams of stopped sections are remembered, the newest: a few full sections.
+const MAX_ENDED: usize = 4 * MAX_SECTION_STREAMS;
 
 /// How far behind the newest packet of a stream one may be and still be a late packet, rather
 /// than one of a sender that began its sequence numbers anew.
@@ -114,7 +122,8 @@ pub(crate) struct Described {
     /// The far side sends here, and we receive.
     pub(crate) receiving: bool,
     pub(crate) declares: Declares,
-    /// What the far side may send here, whether or not we receive it.
+    /// What the far side may send here. A section that was stopped here has them too, for as long
+    /// as the descriptions let the far side send.
     pub(crate) payload_types: Vec<PayloadType>,
 }
 
@@ -186,6 +195,10 @@ struct Section {
     receiving: bool,
     stopped: bool,
     declares: Declares,
+    /// What the applied descriptions let the far side send here.
+    payload_types: Vec<PayloadType>,
+    /// The entries of the table that are this section's: media and repair flows.
+    streams: BTreeSet<SSRC>,
 }
 
 impl Section {
@@ -196,7 +209,7 @@ impl Section {
     }
 }
 
-/// The sections that have ever been described as sending a payload type.
+/// The sections that may be sent a payload type.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Senders {
     #[default]
@@ -205,10 +218,48 @@ enum Senders {
     Several,
 }
 
+/// For each payload type, the sections that may be sent it.
+#[derive(Clone, Debug)]
+struct PayloadTypes([Senders; 128]);
+
+impl PayloadTypes {
+    fn of(sections: &[Section]) -> Self {
+        let mut all = Self([Senders::None; 128]);
+        for (section, of) in sections.iter().enumerate() {
+            all.add(section, &of.payload_types);
+        }
+        all
+    }
+
+    fn add(&mut self, section: usize, payload_types: &[PayloadType]) {
+        for payload_type in payload_types {
+            if let Some(senders) = self.0.get_mut(usize::from(*payload_type)) {
+                *senders = match *senders {
+                    Senders::None => Senders::One(section),
+                    Senders::One(known) if known == section => Senders::One(known),
+                    _ => Senders::Several,
+                };
+            }
+        }
+    }
+
+    fn only_section(&self, payload_type: PayloadType) -> Option<usize> {
+        match self.0.get(usize::from(payload_type))? {
+            Senders::One(section) => Some(*section),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct RemoteStreams {
     streams: BTreeMap<SSRC, Stream>,
     sections: Vec<Section>,
-    payload_types: [Senders; 128],
+    /// By the applied descriptions.
+    agreed: PayloadTypes,
+    /// By those and the latest offer. Read only while that is open.
+    offered: PayloadTypes,
+    /// The media streams of stopped sections, the latest last.
+    ended: VecDeque<SSRC>,
     names: Names,
     /// Packets that have arrived.
     clock: u64,
@@ -221,7 +272,9 @@ impl Default for RemoteStreams {
         Self {
             streams: BTreeMap::new(),
             sections: Vec::new(),
-            payload_types: [Senders::None; 128],
+            agreed: PayloadTypes::of(&[]),
+            offered: PayloadTypes::of(&[]),
+            ended: VecDeque::new(),
             names: Names::default(),
             clock: 0,
             closed: false,
@@ -299,11 +352,13 @@ impl RemoteStreams {
     }
 
     fn media_of(&self, section: usize) -> impl Iterator<Item = (SSRC, &Stream, &Media)> {
-        self.streams.iter().filter_map(move |(ssrc, stream)| {
-            let Role::Media(media) = &stream.role else {
-                return None;
-            };
-            (stream.section == section).then_some((*ssrc, stream, media))
+        let known = self.sections.get(section).map(|of| &of.streams);
+        known.into_iter().flatten().filter_map(|ssrc| {
+            let stream = self.streams.get(ssrc)?;
+            match &stream.role {
+                Role::Media(media) => Some((*ssrc, stream, media)),
+                Role::Repair { .. } => None,
+            }
         })
     }
 
@@ -326,10 +381,16 @@ impl RemoteStreams {
             (0..self.sections.len())
                 .find(|i| !self.sections[*i].stopped && is_named(transceivers, *i, &mid))?
         } else {
-            match self.payload_types.get(usize::from(header.payload_type)) {
-                Some(Senders::One(section)) if negotiated => *section,
-                _ => return None,
+            let payload_types = if negotiated {
+                &self.agreed
+            } else {
+                &self.offered
+            };
+            let section = payload_types.only_section(header.payload_type)?;
+            if self.ended.contains(&header.ssrc) {
+                return None;
             }
+            section
         };
         let receives = self.sections.get(section)?.receiving
             && transceivers.get(section)?.direction().has_recv();
@@ -354,9 +415,15 @@ impl RemoteStreams {
 
     /// A section is over: its streams are nobody's, and no late packet brings one back.
     pub(crate) fn stop(&mut self, c: &mut Connection<'_>, section: usize) {
-        self.release_where(c, |_, stream| stream.section == section);
-        *self.section_mut(section) = Section {
+        let ended: Vec<SSRC> = self.media_of(section).map(|(ssrc, ..)| ssrc).collect();
+        self.ended.extend(ended);
+        let forgotten = self.ended.len().saturating_sub(MAX_ENDED);
+        self.ended.drain(..forgotten);
+        self.release_of(c, section, |_, _| true);
+        let section_state = self.section_mut(section);
+        *section_state = Section {
             stopped: true,
+            payload_types: std::mem::take(&mut section_state.payload_types),
             ..Default::default()
         };
         self.project(c, section);
@@ -371,15 +438,8 @@ impl RemoteStreams {
         for stream in self.streams.values_mut() {
             stream.section -= usize::from(stream.section > removed);
         }
-        for senders in &mut self.payload_types {
-            if let Senders::One(section) = senders {
-                if *section == removed {
-                    *senders = Senders::Several; // no one that is left
-                } else {
-                    *section -= usize::from(*section > removed);
-                }
-            }
-        }
+        self.agreed = PayloadTypes::of(&self.sections);
+        self.offered = self.agreed.clone(); // the offer is rolled back
     }
 
     /// The connection closes. Its statistics can still be read.
@@ -405,7 +465,7 @@ impl RemoteStreams {
     /// The one way out of the table: a media stream goes with its repair flows, and a repair flow
     /// leaves its media stream to open again without it.
     fn release(&mut self, c: &mut Connection<'_>, ssrc: SSRC) {
-        let Some(stream) = self.streams.remove(&ssrc) else {
+        let Some(stream) = self.remove(ssrc) else {
             return;
         };
         match stream.role {
@@ -414,7 +474,7 @@ impl RemoteStreams {
                     c.interceptor.unbind_remote_stream(info);
                 }
                 for repair in [media.rtx, media.fec].into_iter().flatten() {
-                    self.streams.remove(&repair);
+                    self.remove(repair);
                 }
                 c.stats.remove_inbound_rtp_stream(ssrc);
             }
@@ -432,6 +492,36 @@ impl RemoteStreams {
                     info.ssrc != ssrc
                 });
             }
+        }
+    }
+
+    fn insert(&mut self, ssrc: SSRC, stream: Stream) {
+        self.sections[stream.section].streams.insert(ssrc);
+        self.streams.insert(ssrc, stream);
+    }
+
+    fn remove(&mut self, ssrc: SSRC) -> Option<Stream> {
+        let stream = self.streams.remove(&ssrc)?;
+        self.sections[stream.section].streams.remove(&ssrc);
+        Some(stream)
+    }
+
+    /// Lets go of those streams of a section that `goes` says.
+    fn release_of(
+        &mut self,
+        c: &mut Connection<'_>,
+        section: usize,
+        goes: impl Fn(SSRC, &Role) -> bool,
+    ) {
+        let Some(of) = self.sections.get(section) else {
+            return;
+        };
+        let known = of.streams.iter().copied();
+        let gone: Vec<SSRC> = known
+            .filter(|ssrc| goes(*ssrc, &self.streams[ssrc].role))
+            .collect();
+        for ssrc in gone {
+            self.release(c, ssrc);
         }
     }
 
