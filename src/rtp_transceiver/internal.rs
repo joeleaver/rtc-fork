@@ -87,7 +87,7 @@ impl RTCRtpTransceiverInternal {
             // never surfaced the far side's track once it started sending.
             // What is received still follows the direction: `start_rtp` and
             // `rtp_receiver` look at `has_recv`.
-            receiver: Some(RTCRtpReceiverInternal::new(kind, vec![])),
+            receiver: Some(RTCRtpReceiverInternal::new(kind)),
             direction: init.direction,
             current_direction: RTCRtpTransceiverDirection::Unspecified,
             preferred_codecs: vec![],
@@ -175,7 +175,8 @@ impl RTCRtpTransceiverInternal {
         self.current_direction
     }
 
-    /// Irreversibly stops the transceiver.
+    /// Irreversibly stops the transceiver. What it receives is the table's to end:
+    /// `RTCPeerConnection::stop_transceiver` does both.
     ///
     /// After calling this method, the transceiver will no longer send or receive media.
     /// This operation cannot be undone.
@@ -195,9 +196,6 @@ impl RTCRtpTransceiverInternal {
 
         if let Some(sender) = self.sender_mut() {
             sender.stop(media_engine, interceptor)?;
-        }
-        if let Some(receiver) = self.receiver_mut() {
-            receiver.stop(media_engine, interceptor)?;
         }
 
         self.direction = RTCRtpTransceiverDirection::Inactive;

@@ -459,7 +459,12 @@ pub(crate) fn get_rids(media: &MediaDescription) -> Vec<SimulcastRid> {
                 .as_ref()
                 .ok_or(Error::SimulcastRidParseErrorSyntaxIdDirSplit)
                 .and_then(SimulcastRid::try_from)
-                .map(|rid| rids.push(rid))
+                .map(|rid: SimulcastRid| {
+                    // A second line of the same name describes no further layer.
+                    if !rids.iter().any(|known: &SimulcastRid| known.id == rid.id) {
+                        rids.push(rid);
+                    }
+                })
             {
                 log::warn!("Failed to parse RID: {err}");
             }
@@ -1061,6 +1066,12 @@ pub(crate) struct MediaSection {
 /// (RFC 8829/9429 5.10, 5.11). It carries no direction attribute to read.
 pub(crate) fn is_rejected(media: &MediaDescription) -> bool {
     media.media_name.port.value == 0 && media.attribute("bundle-only").is_none()
+}
+
+/// The payload types a section lists.
+pub(crate) fn payload_types(media: &MediaDescription) -> Vec<PayloadType> {
+    let formats = media.media_name.formats.iter();
+    formats.filter_map(|format| format.parse().ok()).collect()
 }
 
 pub(crate) struct PopulateSdpParams {

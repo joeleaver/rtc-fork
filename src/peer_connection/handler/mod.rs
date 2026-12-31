@@ -25,6 +25,7 @@ use crate::peer_connection::message::{
         TaggedRTCMessageInternal,
     },
 };
+use crate::peer_connection::remote_streams::Connection;
 use crate::peer_connection::state::peer_connection_state::RTCPeerConnectionState;
 use crate::peer_connection::state::signaling_state::RTCSignalingState;
 use crate::statistics::accumulator::RTCStatsAccumulator;
@@ -239,17 +240,22 @@ impl RTCPeerConnection {
     pub(crate) fn get_interceptor_handler(&mut self) -> InterceptorHandler<'_> {
         InterceptorHandler::new(
             &mut self.pipeline_context.interceptor_handler_context,
-            &mut self.rtp_transceivers,
-            &self.media_engine,
-            &mut self.interceptor,
-            &mut self.pipeline_context.stats,
+            &mut self.remote_streams,
+            Connection {
+                transceivers: &mut self.rtp_transceivers,
+                media_engine: &self.media_engine,
+                interceptor: &mut self.interceptor,
+                stats: &mut self.pipeline_context.stats,
+            },
+            self.signaling_state == RTCSignalingState::Stable,
         )
     }
 
     pub(crate) fn get_endpoint_handler(&mut self) -> EndpointHandler<'_> {
         EndpointHandler::new(
             &mut self.pipeline_context.endpoint_handler_context,
-            &mut self.rtp_transceivers,
+            &self.rtp_transceivers,
+            &self.remote_streams,
             &mut self.pipeline_context.stats,
         )
     }
@@ -527,6 +533,8 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         self.get_sctp_handler().request_abort();
         self.get_dtls_handler().request_close(now);
         self.flush_writes();
+
+        self.with_remote_streams(|streams, connection| streams.close(connection));
 
         // Try closing everything and collect the errors
         // Shutdown strategy:

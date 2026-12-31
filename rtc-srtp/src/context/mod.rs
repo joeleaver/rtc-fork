@@ -26,6 +26,24 @@ const MAX_ROC: u32 = u32::MAX;
 const SEQ_NUM_MEDIAN: u16 = 1 << 15;
 const SEQ_NUM_MAX: u16 = u16::MAX;
 
+/// How many SSRCs a context that decrypts keeps state for, RTP and RTCP each. Far more than a
+/// session has at once; beyond it, the one not heard for the longest time goes.
+const MAX_REMOTE_SSRCS: usize = 4096;
+
+/// Adds the state of an SSRC whose first packet was authentic, in place of the one not heard for
+/// the longest time if there are [`MAX_REMOTE_SSRCS`] already.
+fn insert_heard<S>(states: &mut HashMap<u32, S>, ssrc: u32, state: S, heard: impl Fn(&S) -> u64) {
+    if states.len() >= MAX_REMOTE_SSRCS
+        && let Some(oldest) = states
+            .iter()
+            .min_by_key(|(_, state)| heard(state))
+            .map(|(ssrc, _)| *ssrc)
+    {
+        states.remove(&oldest);
+    }
+    states.insert(ssrc, state);
+}
+
 /// Encrypt/Decrypt state for a single SRTP SSRC
 #[derive(Default)]
 pub(crate) struct SrtpSsrcState {
@@ -33,6 +51,8 @@ pub(crate) struct SrtpSsrcState {
     index: u64,
     rollover_has_processed: bool,
     replay_detector: Option<Box<dyn ReplayDetector>>,
+    /// When it was last heard, by the context's count of decrypted packets.
+    heard: u64,
 }
 
 /// Encrypt/Decrypt state for a single SRTCP SSRC
@@ -41,6 +61,8 @@ pub(crate) struct SrtcpSsrcState {
     srtcp_index: usize,
     ssrc: u32,
     replay_detector: Option<Box<dyn ReplayDetector>>,
+    /// When it was last heard, by the context's count of decrypted packets.
+    heard: u64,
 }
 
 impl SrtpSsrcState {
@@ -98,6 +120,8 @@ pub struct Context {
 
     srtp_ssrc_states: HashMap<u32, SrtpSsrcState>,
     srtcp_ssrc_states: HashMap<u32, SrtcpSsrcState>,
+    /// Packets decrypted so far.
+    decrypted: u64,
 
     new_srtp_replay_detector: ContextOption,
     new_srtcp_replay_detector: ContextOption,
@@ -166,16 +190,20 @@ impl Context {
             cipher,
             srtp_ssrc_states: HashMap::new(),
             srtcp_ssrc_states: HashMap::new(),
+            decrypted: 0,
             new_srtp_replay_detector: srtp_ctx_opt,
             new_srtcp_replay_detector: srtcp_ctx_opt,
         })
     }
 
     fn get_srtp_ssrc_state(&mut self, ssrc: u32) -> &mut SrtpSsrcState {
+        // For a context that encrypts: its states are never dropped, since the packet index must
+        // not start again under the same key.
+        //
         // `or_insert_with` so the replay detector (a boxed sliding-window
         // detector backed by a heap-allocated bit buffer) is only constructed on
         // the first packet for a given SSRC. `or_insert` would build — and then
-        // immediately drop — a fresh detector on every decrypted packet.
+        // immediately drop — a fresh detector on every packet.
         let new_srtp_replay_detector = &self.new_srtp_replay_detector;
         self.srtp_ssrc_states
             .entry(ssrc)

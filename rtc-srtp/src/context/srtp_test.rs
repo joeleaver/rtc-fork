@@ -175,6 +175,51 @@ fn test_rtp_lifecyle() -> Result<()> {
     Ok(())
 }
 
+/// A context that decrypts keeps state only for SSRCs whose packets are authentic, and for a
+/// fixed number of those: the one not heard for the longest time goes first.
+#[test]
+fn test_remote_ssrc_states_are_bounded() -> Result<()> {
+    let mut encrypt_context = build_test_context()?;
+    let mut decrypt_context = build_test_context()?;
+    let rtp = |ssrc: u32, sequence_number: u16| {
+        rtp::Packet {
+            header: rtp::Header {
+                ssrc,
+                sequence_number,
+                ..Default::default()
+            },
+            payload: RTP_TEST_CASE_DECRYPTED.clone(),
+        }
+        .marshal()
+    };
+    // A receiver report without blocks.
+    let rtcp = |ssrc: u32| [&[0x80, 201, 0, 1][..], &ssrc.to_be_bytes()].concat();
+
+    let mut forged = encrypt_context.encrypt_rtp(&rtp(1, 1)?)?;
+    *forged.last_mut().expect("auth tag") ^= 1;
+    assert!(decrypt_context.decrypt_rtp(&forged).is_err());
+    let mut forged = encrypt_context.encrypt_rtcp(&rtcp(1))?;
+    *forged.last_mut().expect("auth tag") ^= 1;
+    assert!(decrypt_context.decrypt_rtcp(&forged).is_err());
+    assert!(decrypt_context.srtp_ssrc_states.is_empty());
+    assert!(decrypt_context.srtcp_ssrc_states.is_empty());
+
+    let steady = 1;
+    for ssrc in 2..MAX_REMOTE_SSRCS as u32 + 100 {
+        for ssrc in [steady, ssrc] {
+            let packet = encrypt_context.encrypt_rtp(&rtp(ssrc, ssrc as u16)?)?;
+            decrypt_context.decrypt_rtp(&packet)?;
+            let packet = encrypt_context.encrypt_rtcp(&rtcp(ssrc))?;
+            decrypt_context.decrypt_rtcp(&packet)?;
+        }
+    }
+    assert_eq!(decrypt_context.srtp_ssrc_states.len(), MAX_REMOTE_SSRCS);
+    assert_eq!(decrypt_context.srtcp_ssrc_states.len(), MAX_REMOTE_SSRCS);
+    assert!(decrypt_context.srtp_ssrc_states.contains_key(&steady));
+    assert!(decrypt_context.srtcp_ssrc_states.contains_key(&steady));
+    Ok(())
+}
+
 //TODO: BenchmarkEncryptRTP
 //TODO: BenchmarkEncryptRTPInPlace
 //TODO: BenchmarkDecryptRTP

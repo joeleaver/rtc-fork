@@ -247,6 +247,7 @@ pub mod event;
 pub(crate) mod handler;
 mod internal;
 pub mod message;
+pub(crate) mod remote_streams;
 pub mod sdp;
 pub mod state;
 pub mod transport;
@@ -268,6 +269,7 @@ use crate::peer_connection::handler::PipelineContext;
 use crate::peer_connection::handler::dtls::DtlsHandlerContext;
 use crate::peer_connection::handler::ice::IceHandlerContext;
 use crate::peer_connection::handler::sctp::SctpHandlerContext;
+use crate::peer_connection::remote_streams::RemoteStreams;
 use crate::peer_connection::sdp::MediaDescriptionExt;
 use crate::peer_connection::sdp::session_description::RTCSessionDescription;
 use crate::peer_connection::sdp::{
@@ -747,6 +749,8 @@ pub struct RTCPeerConnection {
     pub(crate) pipeline_context: PipelineContext,
     pub(crate) data_channels: DataChannelRegistry,
     pub(super) rtp_transceivers: Vec<RTCRtpTransceiverInternal>,
+    /// Whose each received SSRC is.
+    pub(super) remote_streams: RemoteStreams,
 
     greater_mid: isize,
     sdp_origin: Origin,
@@ -1408,8 +1412,7 @@ impl RTCPeerConnection {
                             if let Some(i) =
                                 RTCPeerConnection::find_by_mid(mid_value, &self.rtp_transceivers)
                             {
-                                self.rtp_transceivers[i]
-                                    .stop(&self.media_engine, &mut self.interceptor)?;
+                                self.stop_transceiver(i)?;
                             }
                             continue;
                         }
@@ -1528,8 +1531,7 @@ impl RTCPeerConnection {
                             if let Some(i) =
                                 RTCPeerConnection::find_by_mid(mid_value, &self.rtp_transceivers)
                             {
-                                self.rtp_transceivers[i]
-                                    .stop(&self.media_engine, &mut self.interceptor)?;
+                                self.stop_transceiver(i)?;
                             }
                             continue;
                         }

@@ -26,7 +26,16 @@ impl Context {
             return Err(Error::ErrTooShortRtp);
         }
 
-        let state = self.get_srtp_ssrc_state(header.ssrc);
+        // The state of a new SSRC is kept only once its packet proves authentic.
+        let mut new = None;
+        let state = match self.srtp_ssrc_states.get_mut(&header.ssrc) {
+            Some(state) => state,
+            None => new.insert(SrtpSsrcState {
+                ssrc: header.ssrc,
+                replay_detector: Some((self.new_srtp_replay_detector)()),
+                ..Default::default()
+            }),
+        };
         let (roc, diff, _) = state.next_rollover_count(header.sequence_number);
         if let Some(replay_detector) = &mut state.replay_detector
             && !replay_detector.check(header.sequence_number as u64)
@@ -38,12 +47,14 @@ impl Context {
         }
 
         let dst = self.cipher.decrypt_rtp(encrypted, header, roc)?;
-        {
-            let state = self.get_srtp_ssrc_state(header.ssrc);
-            if let Some(replay_detector) = &mut state.replay_detector {
-                replay_detector.accept();
-            }
-            state.update_rollover_count(header.sequence_number, diff);
+        if let Some(replay_detector) = &mut state.replay_detector {
+            replay_detector.accept();
+        }
+        state.update_rollover_count(header.sequence_number, diff);
+        self.decrypted += 1;
+        state.heard = self.decrypted;
+        if let Some(state) = new {
+            insert_heard(&mut self.srtp_ssrc_states, header.ssrc, state, |s| s.heard);
         }
 
         Ok(dst)

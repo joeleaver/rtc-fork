@@ -361,10 +361,7 @@ impl RTCRtpTransceiver<'_> {
     pub fn stop(&mut self) -> Result<()> {
         // peer_connection is mutable borrow, its rtp_transceivers won't be resized,
         // so, [self.id] here is safe.
-        self.peer_connection.rtp_transceivers[self.id].stop(
-            &self.peer_connection.media_engine,
-            &mut self.peer_connection.interceptor,
-        )
+        self.peer_connection.stop_transceiver(self.id)
     }
 
     /// Sets the preferred codec list for this transceiver.
