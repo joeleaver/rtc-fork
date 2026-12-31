@@ -28,7 +28,17 @@ impl Context {
         let index = self.cipher.get_rtcp_index(encrypted);
         let ssrc = u32::from_be_bytes([encrypted[4], encrypted[5], encrypted[6], encrypted[7]]);
 
-        if let Some(replay_detector) = &mut self.get_srtcp_ssrc_state(ssrc).replay_detector
+        // The state of a new SSRC is kept only once its packet proves authentic.
+        let mut new = None;
+        let state = match self.srtcp_ssrc_states.get_mut(&ssrc) {
+            Some(state) => state,
+            None => new.insert(SrtcpSsrcState {
+                ssrc,
+                replay_detector: Some((self.new_srtcp_replay_detector)()),
+                ..Default::default()
+            }),
+        };
+        if let Some(replay_detector) = &mut state.replay_detector
             && !replay_detector.check(index as u64)
         {
             return Err(Error::SrtcpSsrcDuplicated(ssrc, index));
@@ -36,8 +46,13 @@ impl Context {
 
         let dst = self.cipher.decrypt_rtcp(encrypted, index, ssrc)?;
 
-        if let Some(replay_detector) = &mut self.get_srtcp_ssrc_state(ssrc).replay_detector {
+        if let Some(replay_detector) = &mut state.replay_detector {
             replay_detector.accept();
+        }
+        self.decrypted += 1;
+        state.heard = self.decrypted;
+        if let Some(state) = new {
+            insert_heard(&mut self.srtcp_ssrc_states, ssrc, state, |s| s.heard);
         }
 
         Ok(dst)

@@ -528,6 +528,12 @@ impl sansio::Protocol<TaggedBytesMut, TaggedRTCMessage, TaggedRTCEvent> for RTCP
         self.get_dtls_handler().request_close(now);
         self.flush_writes();
 
+        for transceiver in &mut self.rtp_transceivers {
+            if let Some(receiver) = transceiver.receiver_mut() {
+                receiver.stop(&self.media_engine, &mut self.interceptor)?;
+            }
+        }
+
         // Try closing everything and collect the errors
         // Shutdown strategy:
         // 1. All Conn close by closing their underlying Conn.

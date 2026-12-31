@@ -453,6 +453,18 @@ impl RTCStatsAccumulator {
             })
     }
 
+    /// Drops what is kept for a received stream, or for the repair flow of one.
+    pub(crate) fn remove_inbound_rtp_stream(&mut self, ssrc: SSRC) {
+        self.inbound_rtp_streams.remove(&ssrc);
+        // The first map holds our own sending streams' flows too.
+        if !self.outbound_rtp_streams.contains_key(&ssrc) {
+            self.rtx_ssrc_to_primary
+                .retain(|_, primary| *primary != ssrc);
+        }
+        self.fec_ssrc_to_primary
+            .retain(|_, primary| *primary != ssrc);
+    }
+
     /// Gets or creates an outbound stream accumulator for the given SSRC.
     ///
     /// # Parameters

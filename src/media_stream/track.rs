@@ -709,35 +709,6 @@ impl MediaStreamTrack {
         }
     }
 
-    pub(crate) fn set_codec_ssrc_by_rid(
-        &mut self,
-        codec: RTCRtpCodec,
-        ssrc: SSRC,
-        rid: &RtpStreamId,
-    ) -> bool {
-        if let Some(coding) = self
-            .codings
-            .iter_mut()
-            .find(|coding| &coding.rtp_coding_parameters.rid == rid)
-        {
-            coding.codec = codec;
-            coding.rtp_coding_parameters.ssrc = Some(ssrc);
-            false
-        } else {
-            self.codings.push(RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    rid: rid.to_string(),
-                    ssrc: Some(ssrc),
-                    rtx: None,
-                    fec: None,
-                },
-                codec,
-                ..Default::default()
-            });
-            true
-        }
-    }
-
     pub(crate) fn get_codec_by_ssrc(&self, ssrc: SSRC) -> Option<&RTCRtpCodec> {
         self.codings
             .iter()
@@ -753,6 +724,15 @@ impl MediaStreamTrack {
     /// Returns the RTP encoding parameters (codings) configured for this track.
     pub fn codings(&self) -> &[RTCRtpEncodingParameters] {
         &self.codings
+    }
+
+    pub(crate) fn codings_mut(&mut self) -> &mut Vec<RTCRtpEncodingParameters> {
+        &mut self.codings
+    }
+
+    /// Replaces the track's RTP encoding parameters (codings).
+    pub fn set_codings(&mut self, codings: Vec<RTCRtpEncodingParameters>) {
+        self.codings = codings;
     }
 
     /// Adds an RTP encoding parameter (coding) to the track.

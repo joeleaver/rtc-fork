@@ -8,10 +8,10 @@ use crate::peer_connection::message::internal::{
     RTCMessageInternal, RTPMessage, TaggedRTCMessageInternal,
 };
 use crate::rtp_transceiver::rtp_receiver::internal::RTCRtpReceiverInternal;
+use crate::rtp_transceiver::rtp_receiver::streams::forget_streams;
 use crate::rtp_transceiver::rtp_sender::rtp_codec::{
     find_fec_payload_type, find_rtx_payload_type, is_repair_codec,
 };
-use crate::rtp_transceiver::rtp_sender::rtp_coding_parameters::RTCRtpCodingParameters;
 use crate::rtp_transceiver::rtp_sender::rtp_header_extension_capability::RTCRtpHeaderExtensionCapability;
 use crate::rtp_transceiver::{
     PayloadType, RTCRtpReceiverId, SSRC, internal::RTCRtpTransceiverInternal,
@@ -265,7 +265,9 @@ impl<'a> InterceptorHandler<'a> {
         })
     }
 
-    /// Returns whether a receiver owns `ssrc`, establishing it if this is its first packet.
+    /// Returns whether a receiver owns `ssrc`, establishing it if this is its first packet since
+    /// the last description was applied. It owns the SSRCs the description declares and those it
+    /// has learned.
     ///
     /// The return value is "this SSRC is accounted for", not "work was done": an already-bound
     /// stream must still stop the caller from trying the rid and undeclared paths, exactly as the
@@ -302,6 +304,8 @@ impl<'a> InterceptorHandler<'a> {
         {
             return false;
         }
+
+        receiver.heard(ssrc);
 
         let is_track_codec_empty = receiver
             .track()
@@ -402,12 +406,13 @@ impl<'a> InterceptorHandler<'a> {
         let stream_id = receiver.track().stream_id().to_owned();
         let new_entry = receiver.track_mut().set_codec_by_ssrc(codec, ssrc);
         assert!(!new_entry);
+        let rid = receiver.track().rid(ssrc).cloned();
 
         // Create inbound stream accumulator before firing OnOpen event
         self.stats
             .get_or_create_inbound_rtp_streams(ssrc, kind, &track_id, &mid, rtx_ssrc, fec_ssrc, id);
 
-        self.emit_on_open(now, id, track_id, stream_id, ssrc, None);
+        self.emit_on_open(now, id, track_id, stream_id, ssrc, rid);
         true
     }
 
@@ -452,7 +457,9 @@ impl<'a> InterceptorHandler<'a> {
         sections.next().is_none().then_some(section)
     }
 
-    /// An SSRC absent from the SDP. A section takes one such stream.
+    /// An SSRC absent from the SDP, on a section whose streams the SDP does not name. The section
+    /// takes a further one, as when the sender changes its SSRC, within the bound of
+    /// [`RTCRtpReceiverInternal::learn_stream`].
     fn bind_undeclared_ssrc(
         &mut self,
         now: Instant,
@@ -471,8 +478,8 @@ impl<'a> InterceptorHandler<'a> {
         let Some(receiver) = transceiver.receiver_mut() else {
             return false;
         };
-        if !receiver.track().codings().is_empty() {
-            // Its stream is declared or bound already, or it is rid-based: the rid path's.
+        if receiver.streams_declared() {
+            // By SSRC, and this is none of them, or by rid: the rid path's.
             return false;
         }
         let Some(codec) = receiver
@@ -492,13 +499,10 @@ impl<'a> InterceptorHandler<'a> {
             return false;
         }
 
-        let receive_codings = vec![RTCRtpCodingParameters {
-            rid: "".to_string(),
-            ssrc: Some(ssrc),
-            rtx: None,
-            fec: None,
-        }];
-        receiver.set_coding_parameters(receive_codings);
+        let evicted = receiver.learn_stream("", ssrc, codec.rtp_codec.clone());
+        forget_streams(evicted.as_slice(), self.interceptor, self.stats);
+        // Left by a section that stopped, if at all.
+        self.stats.remove_inbound_rtp_stream(ssrc);
 
         let parameters = receiver.get_parameters(self.media_engine);
         // An undeclared SSRC arrived without any `a=ssrc-group` to associate it with, so there is
@@ -518,11 +522,6 @@ impl<'a> InterceptorHandler<'a> {
 
         let track_id = receiver.track().track_id().to_owned();
         let stream_id = receiver.track().stream_id().to_owned();
-        // assert it inserts a new entry
-        let new_entry = receiver
-            .track_mut()
-            .set_codec_by_ssrc(codec.rtp_codec, ssrc);
-        assert!(new_entry);
 
         // Create inbound stream accumulator before firing OnOpen event
         // Note: undeclared SSRC case doesn't have RTX/FEC info
@@ -583,11 +582,17 @@ impl<'a> InterceptorHandler<'a> {
         };
 
         // Validate rid against SDP. If invalid then drop it.
-        match receiver.get_coding_parameter_mut_by_rid(rid.as_str()) {
-            None => return false,
-            Some(coding) if coding.ssrc == Some(ssrc) => return true,
-            Some(coding) => coding.ssrc = Some(ssrc),
+        if !receiver
+            .get_coding_parameters()
+            .iter()
+            .any(|coding| coding.rid == rid)
+        {
+            return false;
         }
+        let evicted = receiver.learn_stream(&rid, ssrc, codec.rtp_codec.clone());
+        forget_streams(evicted.as_slice(), self.interceptor, self.stats);
+        // Left by a section that stopped, if at all.
+        self.stats.remove_inbound_rtp_stream(ssrc);
 
         // Get RTX and FEC SSRCs from coding parameters.
         //
@@ -665,10 +670,6 @@ impl<'a> InterceptorHandler<'a> {
 
         let track_id = receiver.track().track_id().to_owned();
         let stream_id = receiver.track().stream_id().to_owned();
-        let new_entry = receiver
-            .track_mut()
-            .set_codec_ssrc_by_rid(codec.rtp_codec, ssrc, &rid);
-        assert!(!new_entry);
 
         // Create inbound stream accumulator before firing OnOpen event
         self.stats
@@ -1124,8 +1125,9 @@ mod stream_binding_tests {
     use crate::peer_connection::message::RTCMessage;
     use crate::peer_connection::sdp::session_description::RTCSessionDescription;
     use crate::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
+    use crate::rtp_transceiver::rtp_receiver::streams::MAX_LEARNED_STREAMS;
     use crate::rtp_transceiver::rtp_sender::{
-        RTCRtpCodec, RTCRtpCodecParameters, RTCRtpEncodingParameters,
+        RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
         RTCRtpHeaderExtensionCapability, RTCRtpRtxParameters, RtpCodecKind,
     };
     use crate::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
@@ -1133,6 +1135,7 @@ mod stream_binding_tests {
     use interceptor::StreamInfo;
     use sansio::Protocol as _;
     use shared::TransportContext;
+    use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
 
     fn coding(primary_ssrc: u32, rtx_ssrc: Option<u32>) -> RTCRtpCodingParameters {
@@ -1160,9 +1163,15 @@ mod stream_binding_tests {
     #[derive(Clone, Default)]
     struct Recorder {
         bound: Arc<Mutex<Vec<StreamInfo>>>,
+        live: Arc<Mutex<HashSet<u32>>>,
     }
 
     impl Recorder {
+        /// The SSRCs bound and not unbound since.
+        fn live(&self) -> HashSet<u32> {
+            self.live.lock().unwrap().clone()
+        }
+
         fn bound_ssrcs(&self) -> Vec<u32> {
             self.bound
                 .lock()
@@ -1205,8 +1214,11 @@ mod stream_binding_tests {
         fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
         fn bind_remote_stream(&mut self, info: &StreamInfo) {
             self.bound.lock().unwrap().push(info.clone());
+            self.live.lock().unwrap().insert(info.ssrc);
         }
-        fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+        fn unbind_remote_stream(&mut self, info: &StreamInfo) {
+            self.live.lock().unwrap().remove(&info.ssrc);
+        }
     }
 
     /// A receiver for a remote track whose SSRC was declared in the SDP but whose codec is not yet
@@ -1635,11 +1647,8 @@ mod stream_binding_tests {
         assert_eq!(vec![3000], recorder.bound_ssrcs());
     }
 
-    /// An offer of several sections with `a=msid` and no `a=ssrc` is answered, and each stream
-    /// opens on the section its MID names, or the only one with its payload type. One that fits
-    /// no section, or more than one, opens nothing (RFC 8843 9.2; rinch #3989).
-    #[test]
-    fn undeclared_streams_open_on_the_section_they_name() {
+    /// A peer that sends `tracks`, and one that may receive media already.
+    fn call(tracks: &[(&str, RtpCodecKind)]) -> (RTCPeerConnection, RTCPeerConnection) {
         let peer = || {
             let mut media_engine = MediaEngine::default();
             media_engine.register_default_codecs().expect("codecs");
@@ -1650,16 +1659,16 @@ mod stream_binding_tests {
                 .expect("peer")
         };
         let (mut a, mut b) = (peer(), peer());
-        for (track, kind, mime_type, clock_rate, channels) in [
-            ("mic", RtpCodecKind::Audio, "audio/opus", 48_000, 2),
-            ("camera", RtpCodecKind::Video, "video/VP8", 90_000, 0),
-            ("screen", RtpCodecKind::Video, "video/VP8", 90_000, 0),
-        ] {
+        for (track, kind) in tracks {
+            let (mime_type, clock_rate, channels) = match kind {
+                RtpCodecKind::Audio => ("audio/opus", 48_000, 2),
+                _ => ("video/VP8", 90_000, 0),
+            };
             a.add_track(MediaStreamTrack::new(
                 "stream".to_owned(),
-                track.to_owned(),
+                (*track).to_owned(),
                 "label".to_owned(),
-                kind,
+                *kind,
                 vec![RTCRtpEncodingParameters {
                     rtp_coding_parameters: coding(1000, None),
                     codec: RTCRtpCodec {
@@ -1676,41 +1685,116 @@ mod stream_binding_tests {
         b.pipeline_context
             .interceptor_handler_context
             .is_dtls_handshake_complete = true;
+        (a, b)
+    }
 
-        let sdp: String = a
-            .create_offer(None)
-            .expect("offer")
-            .sdp
+    /// `a`'s offer without its `a=ssrc` lines.
+    fn undeclared_offer(a: &mut RTCPeerConnection) -> String {
+        let offer = a.create_offer(None).expect("offer").sdp;
+        offer
             .split_inclusive('\n')
             .filter(|line| !line.starts_with("a=ssrc"))
-            .collect();
-        let offer = RTCSessionDescription::offer(sdp).expect("munged offer");
+            .collect()
+    }
+
+    /// `sdp` with `change` made to its media section `at`.
+    fn with_section(sdp: &str, at: usize, change: impl Fn(&str) -> String) -> String {
+        let mut parts: Vec<String> = sdp.split("\nm=").map(str::to_owned).collect();
+        parts[at + 1] = change(&parts[at + 1]);
+        parts.join("\nm=")
+    }
+
+    /// `b` takes the offer and sets its own answer.
+    fn answer(b: &mut RTCPeerConnection, sdp: &str) {
+        let offer = RTCSessionDescription::offer(sdp.to_owned()).expect("munged offer");
         b.set_remote_description(Instant::now(), offer)
             .expect("remote offer");
         let answer = b.create_answer(None).expect("answer");
         b.set_local_description(Instant::now(), answer)
             .expect("the answer is set");
+    }
 
-        let payload_type = |section: usize, mime_type: &str| {
-            let receiver = b.rtp_transceivers[section].receiver();
-            let codecs = receiver.as_ref().expect("receiver").get_codec_preferences();
-            codecs
-                .iter()
-                .find(|codec| codec.rtp_codec.mime_type.eq_ignore_ascii_case(mime_type))
-                .expect("negotiated")
-                .payload_type
+    /// The payload type of `mime_type` on a section of `b`.
+    fn payload_type(b: &RTCPeerConnection, section: usize, mime_type: &str) -> u8 {
+        let receiver = b.rtp_transceivers[section].receiver();
+        let codecs = receiver.as_ref().expect("receiver").get_codec_preferences();
+        codecs
+            .iter()
+            .find(|codec| codec.rtp_codec.mime_type.eq_ignore_ascii_case(mime_type))
+            .expect("negotiated")
+            .payload_type
+    }
+
+    /// `b` receives a packet with these header extensions, by their URIs. Returns the track it
+    /// was delivered to, and the section and track it opened.
+    fn receive(
+        b: &mut RTCPeerConnection,
+        ssrc: u32,
+        payload_type: u8,
+        extensions: &[(&str, &[u8])],
+    ) -> (Option<String>, Option<(usize, String)>) {
+        let mut header = rtp::Header {
+            payload_type,
+            sequence_number: 1,
+            ssrc,
+            ..Default::default()
         };
-        let (opus, vp8) = (payload_type(0, "audio/opus"), payload_type(1, "video/VP8"));
+        for (uri, value) in extensions {
+            let (id, _, _) =
+                b.media_engine
+                    .get_header_extension_id(RTCRtpHeaderExtensionCapability {
+                        uri: (*uri).to_owned(),
+                    });
+            header
+                .set_extension(id as u8, Bytes::copy_from_slice(value))
+                .expect("extension");
+        }
+        b.get_interceptor_handler()
+            .handle_read(TaggedRTCMessageInternal {
+                now: Instant::now(),
+                transport: TransportContext::default(),
+                message: RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtp(rtp::Packet {
+                    header,
+                    payload: Bytes::from_static(&[0xDE, 0xAD]),
+                }))),
+            })
+            .expect("handle_read");
+        let delivered = std::iter::from_fn(|| b.poll_read()).find_map(|m| match m.message {
+            RTCMessage::RtpPacket(track, _) => Some(track),
+            _ => None,
+        });
+        let opened = std::iter::from_fn(|| b.poll_event()).find_map(|e| match e {
+            RTCPeerConnectionEvent::OnTrack(RTCTrackEvent::OnOpen(init)) => {
+                Some((init.receiver_id.0, init.track_id))
+            }
+            _ => None,
+        });
+        (delivered, opened)
+    }
+
+    const MID: &str = ::sdp::extmap::SDES_MID_URI;
+    const RID: &str = ::sdp::extmap::SDES_RTP_STREAM_ID_URI;
+
+    /// An offer of several sections with `a=msid` and no `a=ssrc` is answered, and each stream
+    /// opens on the section its MID names, or the only one with its payload type. One that fits
+    /// no section, or more than one, opens nothing (RFC 8843 9.2; rinch #3989).
+    #[test]
+    fn undeclared_streams_open_on_the_section_they_name() {
+        let (mut a, mut b) = call(&[
+            ("mic", RtpCodecKind::Audio),
+            ("camera", RtpCodecKind::Video),
+            ("screen", RtpCodecKind::Video),
+        ]);
+        answer(&mut b, &undeclared_offer(&mut a));
+        let (opus, vp8) = (
+            payload_type(&b, 0, "audio/opus"),
+            payload_type(&b, 1, "video/VP8"),
+        );
         let mids: Vec<_> = b
             .rtp_transceivers
             .iter()
             .map(|t| t.mid().clone().expect("mid"))
             .collect();
-        let (mid_extension, _, _) =
-            b.media_engine
-                .get_header_extension_id(RTCRtpHeaderExtensionCapability {
-                    uri: ::sdp::extmap::SDES_MID_URI.to_owned(),
-                });
 
         let nowhere = None;
         for (ssrc, payload_type, mid, opens) in [
@@ -1721,42 +1805,11 @@ mod stream_binding_tests {
             (5, vp8, Some(mids[2].as_bytes()), Some((2, "screen"))),
             (6, opus, None, Some((0, "mic"))),
             (7, vp8, Some(mids[1].as_bytes()), Some((1, "camera"))),
-            // A section has one undeclared stream.
-            (8, vp8, Some(mids[1].as_bytes()), nowhere),
+            // The sender goes on under another SSRC.
+            (8, vp8, Some(mids[1].as_bytes()), Some((1, "camera"))),
         ] {
-            let mut header = rtp::Header {
-                payload_type,
-                sequence_number: 1,
-                ssrc,
-                ..Default::default()
-            };
-            if let Some(mid) = mid {
-                header
-                    .set_extension(mid_extension as u8, Bytes::copy_from_slice(mid))
-                    .expect("mid extension");
-            }
-            b.get_interceptor_handler()
-                .handle_read(TaggedRTCMessageInternal {
-                    now: Instant::now(),
-                    transport: TransportContext::default(),
-                    message: RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtp(
-                        rtp::Packet {
-                            header,
-                            payload: Bytes::from_static(&[0xDE, 0xAD]),
-                        },
-                    ))),
-                })
-                .expect("handle_read");
-            let delivered = std::iter::from_fn(|| b.poll_read()).find_map(|m| match m.message {
-                RTCMessage::RtpPacket(track, _) => Some(track),
-                _ => None,
-            });
-            let opened = std::iter::from_fn(|| b.poll_event()).find_map(|e| match e {
-                RTCPeerConnectionEvent::OnTrack(RTCTrackEvent::OnOpen(init)) => {
-                    Some((init.receiver_id.0, init.track_id))
-                }
-                _ => None,
-            });
+            let extensions: Vec<_> = mid.iter().map(|mid| (MID, *mid)).collect();
+            let (delivered, opened) = receive(&mut b, ssrc, payload_type, &extensions);
             assert_eq!(
                 delivered.as_deref(),
                 opens.map(|(_, track)| track),
@@ -1764,6 +1817,160 @@ mod stream_binding_tests {
             );
             let opens = opens.map(|(section, track)| (section, track.to_owned()));
             assert_eq!(opened, opens, "{ssrc}");
+        }
+    }
+
+    /// What a section has learned outlives a renegotiation and a pause, since the sender does not
+    /// name the section again. It goes when the section does (rinch #3989).
+    #[test]
+    fn a_learned_stream_lasts_as_long_as_its_section() {
+        let (mut a, mut b) = call(&[
+            ("camera", RtpCodecKind::Video),
+            ("screen", RtpCodecKind::Video),
+        ]);
+        let offer = undeclared_offer(&mut a);
+        answer(&mut b, &offer);
+        let vp8 = payload_type(&b, 0, "video/VP8");
+        let mids: Vec<_> = b
+            .rtp_transceivers
+            .iter()
+            .map(|t| t.mid().clone().expect("mid"))
+            .collect();
+        let camera = Some("camera".to_owned());
+        let screen = Some("screen".to_owned());
+        assert_eq!(
+            receive(&mut b, 1, vp8, &[(MID, mids[0].as_bytes())]).0,
+            camera
+        );
+        assert_eq!(
+            receive(&mut b, 2, vp8, &[(MID, mids[1].as_bytes())]).0,
+            screen
+        );
+
+        let paused = with_section(&offer, 0, |s| s.replace("a=sendrecv", "a=inactive"));
+        assert_ne!(paused, offer);
+        for (what, sdp) in [("again", &offer), ("paused", &paused), ("resumed", &offer)] {
+            answer(&mut b, sdp);
+            if what != "paused" {
+                assert_eq!(receive(&mut b, 1, vp8, &[]).0, camera, "{what}");
+            }
+            assert_eq!(receive(&mut b, 2, vp8, &[]).0, screen, "{what}");
+        }
+
+        // The first section is rejected; its SSRC is free for the other.
+        let rejected = with_section(&offer, 0, |s| s.replacen("video 9 ", "video 0 ", 1));
+        assert_ne!(rejected, offer);
+        answer(&mut b, &rejected);
+        assert_eq!(receive(&mut b, 2, vp8, &[]).0, screen);
+        assert_eq!(
+            receive(&mut b, 1, vp8, &[(MID, mids[1].as_bytes())]).0,
+            screen
+        );
+
+        b.close().expect("close");
+        for transceiver in &b.rtp_transceivers {
+            let receiver = transceiver.receiver().as_ref().expect("receiver");
+            assert!(receiver.get_coding_parameters().is_empty());
+            assert!(receiver.track().codings().is_empty());
+        }
+    }
+
+    /// Two sections whose tracks the description calls the same: the second has an id of its own,
+    /// and keeps it when the first stops, until it is really given another name (rinch #3989).
+    #[test]
+    fn a_track_keeps_its_id_when_the_name_it_shares_is_free() {
+        let (mut a, mut b) = call(&[
+            ("same", RtpCodecKind::Video),
+            ("other", RtpCodecKind::Video),
+        ]);
+        let offer = a.create_offer(None).expect("offer").sdp;
+        let alike = offer.replace("stream other", "stream same");
+        assert_ne!(alike, offer);
+        let ids = |b: &RTCPeerConnection| {
+            [0, 1].map(|section| {
+                let receiver = b.rtp_transceivers[section].receiver().as_ref();
+                receiver.expect("receiver").track().track_id().clone()
+            })
+        };
+        answer(&mut b, &alike);
+        let first = ids(&b);
+        assert_eq!(first[0], "same");
+        assert_ne!(first[1], "same");
+        for sdp in [
+            with_section(&alike, 0, |s| s.replace("a=sendrecv", "a=inactive")),
+            alike.clone(),
+            with_section(&alike, 0, |s| s.replace("stream same", "stream new")),
+            with_section(&alike, 0, |s| s.replacen("video 9 ", "video 0 ", 1)),
+        ] {
+            assert_ne!(sdp, offer);
+            answer(&mut b, &sdp);
+            assert_eq!(ids(&b)[1], first[1]);
+        }
+        let renamed = with_section(&offer, 0, |s| s.replacen("video 9 ", "video 0 ", 1));
+        answer(&mut b, &renamed);
+        assert_eq!(ids(&b)[1], "other");
+    }
+
+    /// Bounded per-section stream state: a layer, or a section without layers, keeps a fixed
+    /// number of the streams it has learned, and the one being sent is always among them
+    /// (rinch #3989).
+    #[test]
+    fn a_section_keeps_a_bounded_number_of_learned_streams() {
+        for layers in [false, true] {
+            let (mut a, mut b) = call(&[("camera", RtpCodecKind::Video)]);
+            let recorder = Recorder::default();
+            b.interceptor = Box::new(recorder.clone());
+            let mut offer = undeclared_offer(&mut a);
+            if layers {
+                offer.push_str("a=rid:l send\r\na=rid:h send\r\na=simulcast:send l;h\r\n");
+            }
+            answer(&mut b, &offer);
+            let vp8 = payload_type(&b, 0, "video/VP8");
+            let mid = b.rtp_transceivers[0].mid().clone().expect("mid");
+            let names = |rid: &'static str| {
+                let mut names = vec![(MID, mid.as_bytes())];
+                if layers {
+                    names.push((RID, rid.as_bytes()));
+                }
+                names
+            };
+            // The recorder passes nothing on, so what is open is read from the receiver.
+            let has = |b: &RTCPeerConnection, ssrc: u32| {
+                let receiver = b.rtp_transceivers[0].receiver().as_ref();
+                receiver
+                    .expect("receiver")
+                    .track()
+                    .ssrcs()
+                    .any(|s| s == ssrc)
+            };
+
+            let (steady, other) = (1, 2);
+            receive(&mut b, steady, vp8, &names("h"));
+            if layers {
+                receive(&mut b, other, vp8, &names("l"));
+            }
+            for ssrc in 100..100 + 3 * MAX_LEARNED_STREAMS as u32 {
+                receive(&mut b, ssrc, vp8, &names("h"));
+                assert!(has(&b, ssrc), "a new stream is taken");
+                receive(&mut b, steady, vp8, &[]);
+                assert!(has(&b, steady), "the one being sent stays");
+            }
+            assert_eq!(has(&b, other), layers, "another layer's is not touched");
+
+            let most = MAX_LEARNED_STREAMS + usize::from(layers);
+            let receiver = b.rtp_transceivers[0].receiver().as_ref().expect("receiver");
+            assert_eq!(receiver.get_coding_parameters().len(), most);
+            assert_eq!(receiver.track().codings().len(), most);
+            assert_eq!(b.pipeline_context.stats.inbound_rtp_streams.len(), most);
+            assert_eq!(recorder.live().len(), most);
+
+            // A new description keeps them, and no more.
+            answer(&mut b, &offer);
+            receive(&mut b, steady, vp8, &[]);
+            assert!(has(&b, steady));
+            assert_eq!(recorder.live().len(), most);
+            b.close().expect("close");
+            assert!(recorder.live().is_empty());
         }
     }
 

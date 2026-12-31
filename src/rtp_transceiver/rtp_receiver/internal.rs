@@ -1,10 +1,11 @@
-use crate::media_stream::track::MediaStreamTrack;
+use crate::media_stream::track::{MediaStreamTrack, MediaStreamTrackId};
 use crate::peer_connection::configuration::interceptor_registry::create_stream_info;
 use crate::peer_connection::configuration::media_engine::MediaEngine;
 use crate::rtp_transceiver::direction::RTCRtpTransceiverDirection;
 use crate::rtp_transceiver::rtp_receiver::rtp_contributing_source::{
     RTCRtpContributingSource, RTCRtpSynchronizationSource,
 };
+use crate::rtp_transceiver::rtp_receiver::streams::{ssrcs_of, unbind_ssrc};
 use crate::rtp_transceiver::rtp_sender::rtp_capabilities::RTCRtpCapabilities;
 use crate::rtp_transceiver::rtp_sender::rtp_codec::{
     CodecMatch, RtpCodecKind, codec_parameters_fuzzy_search, find_fec_payload_type,
@@ -33,12 +34,13 @@ use std::time::Duration;
 #[derive(Default, Debug, Clone)]
 pub(crate) struct RTCRtpReceiverInternal {
     kind: RtpCodecKind,
-    track: MediaStreamTrack,
+    pub(super) track: MediaStreamTrack,
     contributing_sources: Vec<RTCRtpContributingSource>,
     synchronization_sources: Vec<RTCRtpSynchronizationSource>,
     jitter_buffer_target: Duration,
 
-    receive_codings: Vec<RTCRtpCodingParameters>,
+    /// In the order their streams were last heard (`streams.rs`).
+    pub(super) receive_codings: Vec<RTCRtpCodingParameters>,
     receive_codecs: Vec<RTCRtpCodecParameters>,
 
     /// Whether the last description applied by `RTCPeerConnection::start_rtp`
@@ -46,6 +48,14 @@ pub(crate) struct RTCRtpReceiverInternal {
     /// that: it gains `recv` when an offer arrives, or when the application asks
     /// for it, before the answer gives this receiver its track.
     receiving: bool,
+
+    /// Whether that description names the section's streams, by SSRC or by rid. If not, the
+    /// section takes those its packets bring.
+    streams_declared: bool,
+
+    /// What that description calls the track, which is not always its id
+    /// (`RTCPeerConnection::remote_track_id`).
+    described_track_id: Option<MediaStreamTrackId>,
 
     last_returned_parameters: Option<RTCRtpReceiveParameters>,
 }
@@ -70,6 +80,8 @@ impl RTCRtpReceiverInternal {
 
             receive_codecs: vec![],
             receiving: false,
+            streams_declared: false,
+            described_track_id: None,
             last_returned_parameters: None,
         }
     }
@@ -84,6 +96,22 @@ impl RTCRtpReceiverInternal {
 
     pub(crate) fn set_receiving(&mut self, receiving: bool) {
         self.receiving = receiving;
+    }
+
+    pub(crate) fn streams_declared(&self) -> bool {
+        self.streams_declared
+    }
+
+    pub(crate) fn set_streams_declared(&mut self, declared: bool) {
+        self.streams_declared = declared;
+    }
+
+    pub(crate) fn described_track_id(&self) -> Option<&str> {
+        self.described_track_id.as_deref()
+    }
+
+    pub(crate) fn set_described_track_id(&mut self, id: MediaStreamTrackId) {
+        self.described_track_id = Some(id);
     }
 
     pub(crate) fn track(&self) -> &MediaStreamTrack {
@@ -207,15 +235,6 @@ impl RTCRtpReceiverInternal {
         &self.receive_codings
     }
 
-    pub(crate) fn get_coding_parameter_mut_by_rid(
-        &mut self,
-        rid: &str,
-    ) -> Option<&mut RTCRtpCodingParameters> {
-        self.receive_codings
-            .iter_mut()
-            .find(|coding| coding.rid.as_str() == rid)
-    }
-
     pub(crate) fn set_coding_parameters(&mut self, receive_codings: Vec<RTCRtpCodingParameters>) {
         self.receive_codings = receive_codings;
         //TODO: if get_parameters is changed to use receive_codings to return it in RTCRtpReceiveParameters
@@ -241,6 +260,14 @@ impl RTCRtpReceiverInternal {
         interceptor: &mut dyn Interceptor,
     ) -> Result<()> {
         self.interceptor_remote_streams_op(media_engine, interceptor, false);
+
+        // The section is over: its streams are nobody's now, and a section that takes its place
+        // may bring the same SSRCs. The call above passes over a stream whose codec is not known
+        // (again) yet, which the interceptors may still have from before.
+        self.receiving = false;
+        for ssrc in self.retain_streams(|_| false).iter().flat_map(ssrcs_of) {
+            unbind_ssrc(interceptor, ssrc);
+        }
 
         Ok(())
     }
